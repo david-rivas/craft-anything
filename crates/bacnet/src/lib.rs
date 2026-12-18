@@ -1,0 +1,523 @@
+//! Read-only BACnet/IP codec, written from the open ASHRAE 135 standard.
+//!
+//! This crate only builds and parses frames; it opens no sockets. It covers what a reader needs
+//! to find controllers and read their objects: Who-Is, I-Am, ReadProperty and its answers.
+//! It has no write services on purpose: writing changes live building equipment.
+
+use serde::Serialize;
+
+/// UDP port BACnet/IP uses unless a site changes it (0xBAC0).
+pub const DEFAULT_PORT: u16 = 47808;
+
+/// Largest frame we accept; a BACnet/IP datagram cannot carry more.
+const MAX_FRAME: usize = 1497;
+
+const BVLC_TYPE: u8 = 0x81;
+const BVLC_UNICAST: u8 = 0x0A;
+const BVLC_BROADCAST: u8 = 0x0B;
+const NPDU_VERSION: u8 = 0x01;
+const NPDU_EXPECTING_REPLY: u8 = 0x04;
+
+const PDU_CONFIRMED: u8 = 0x0;
+const PDU_UNCONFIRMED: u8 = 0x1;
+const PDU_COMPLEX_ACK: u8 = 0x3;
+const PDU_ERROR: u8 = 0x5;
+const PDU_REJECT: u8 = 0x6;
+const PDU_ABORT: u8 = 0x7;
+
+const SERVICE_I_AM: u8 = 0x00;
+const SERVICE_WHO_IS: u8 = 0x08;
+const SERVICE_READ_PROPERTY: u8 = 0x0C;
+
+/// Common object types (ASHRAE 135 clause 21, BACnetObjectType).
+pub mod object_type {
+    pub const ANALOG_INPUT: u16 = 0;
+    pub const ANALOG_OUTPUT: u16 = 1;
+    pub const ANALOG_VALUE: u16 = 2;
+    pub const BINARY_INPUT: u16 = 3;
+    pub const BINARY_OUTPUT: u16 = 4;
+    pub const BINARY_VALUE: u16 = 5;
+    pub const DEVICE: u16 = 8;
+    pub const MULTI_STATE_INPUT: u16 = 13;
+    pub const SCHEDULE: u16 = 17;
+    pub const MULTI_STATE_VALUE: u16 = 19;
+    pub const TREND_LOG: u16 = 20;
+}
+
+/// Common property ids (ASHRAE 135 clause 21, BACnetPropertyIdentifier).
+pub mod property {
+    pub const DESCRIPTION: u32 = 28;
+    pub const OBJECT_LIST: u32 = 76;
+    pub const OBJECT_NAME: u32 = 77;
+    pub const PRESENT_VALUE: u32 = 85;
+    pub const UNITS: u32 = 117;
+}
+
+/// Why a frame could not be built or read.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("frame ends early")]
+    Truncated,
+    #[error("frame is larger than BACnet/IP allows")]
+    TooLarge,
+    #[error("not a BACnet/IP frame")]
+    NotBacnetIp,
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
+    #[error("malformed: {0}")]
+    Malformed(&'static str),
+}
+
+/// An object's type and instance number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ObjectId {
+    pub object_type: u16,
+    pub instance: u32,
+}
+
+impl ObjectId {
+    const INSTANCE_MASK: u32 = 0x003F_FFFF;
+
+    /// Builds an id; `None` when the type or instance does not fit in 32 bits.
+    pub fn new(object_type: u16, instance: u32) -> Option<Self> {
+        (object_type < 1024 && instance <= Self::INSTANCE_MASK).then_some(Self { object_type, instance })
+    }
+
+    fn to_u32(self) -> u32 {
+        (u32::from(self.object_type) << 22) | self.instance
+    }
+
+    fn from_u32(raw: u32) -> Self {
+        // The type is the top 10 bits, so it always fits in u16.
+        let object_type = u16::try_from(raw >> 22).unwrap_or(u16::MAX);
+        Self { object_type, instance: raw & Self::INSTANCE_MASK }
+    }
+}
+
+/// A decoded application-tagged value.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum Value {
+    Null,
+    Boolean(bool),
+    Unsigned(u64),
+    Signed(i64),
+    Real(f32),
+    Double(f64),
+    OctetString(Vec<u8>),
+    CharacterString(String),
+    BitString { unused_bits: u8, bytes: Vec<u8> },
+    Enumerated(u64),
+    Date([u8; 4]),
+    Time([u8; 4]),
+    ObjectId(ObjectId),
+}
+
+/// A device's answer to Who-Is.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IAm {
+    pub device: ObjectId,
+    pub max_apdu: u64,
+    pub segmentation: u64,
+    pub vendor_id: u64,
+}
+
+/// What a device sent back.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum Message {
+    IAm(IAm),
+    ReadPropertyAck {
+        invoke_id: u8,
+        object: ObjectId,
+        property: u32,
+        array_index: Option<u32>,
+        values: Vec<Value>,
+    },
+    Error {
+        invoke_id: u8,
+        service: u8,
+        class: u64,
+        code: u64,
+    },
+    Reject {
+        invoke_id: u8,
+        reason: u8,
+    },
+    Abort {
+        invoke_id: u8,
+        reason: u8,
+    },
+    /// A valid frame of a kind this reader does not use.
+    Other {
+        pdu_type: u8,
+    },
+}
+
+// ---- encoding ----
+
+fn push_unsigned_bytes(out: &mut Vec<u8>, value: u32) -> usize {
+    let bytes = value.to_be_bytes();
+    let skip = bytes.iter().take(3).take_while(|b| **b == 0).count();
+    let kept = bytes.get(skip..).unwrap_or(&bytes);
+    out.extend_from_slice(kept);
+    kept.len()
+}
+
+fn push_context_unsigned(out: &mut Vec<u8>, tag: u8, value: u32) {
+    let at = out.len();
+    out.push(0);
+    let len = push_unsigned_bytes(out, value);
+    // len is 1..=4, so it fits the 3-bit length field.
+    if let Some(b) = out.get_mut(at) {
+        *b = (tag << 4) | 0x08 | len as u8;
+    }
+}
+
+fn frame(function: u8, npdu_control: u8, apdu: &[u8]) -> Result<Vec<u8>, Error> {
+    let total = 4 + 2 + apdu.len();
+    let len = u16::try_from(total).map_err(|_| Error::TooLarge)?;
+    if total > MAX_FRAME {
+        return Err(Error::TooLarge);
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&[BVLC_TYPE, function]);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&[NPDU_VERSION, npdu_control]);
+    out.extend_from_slice(apdu);
+    Ok(out)
+}
+
+/// A local broadcast Who-Is, optionally limited to a device instance range.
+pub fn encode_who_is(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
+    let mut apdu = vec![PDU_UNCONFIRMED << 4, SERVICE_WHO_IS];
+    if let Some((low, high)) = range {
+        if low > high || high > ObjectId::INSTANCE_MASK {
+            return Err(Error::Malformed("device range"));
+        }
+        push_context_unsigned(&mut apdu, 0, low);
+        push_context_unsigned(&mut apdu, 1, high);
+    }
+    frame(BVLC_BROADCAST, 0x00, &apdu)
+}
+
+/// A unicast ReadProperty request. Asks for answers of up to 1476 octets, unsegmented.
+pub fn encode_read_property(invoke_id: u8, object: ObjectId, property: u32, array_index: Option<u32>) -> Result<Vec<u8>, Error> {
+    let mut apdu = vec![PDU_CONFIRMED << 4, 0x05, invoke_id, SERVICE_READ_PROPERTY];
+    apdu.push(0x0C);
+    apdu.extend_from_slice(&object.to_u32().to_be_bytes());
+    push_context_unsigned(&mut apdu, 1, property);
+    if let Some(index) = array_index {
+        push_context_unsigned(&mut apdu, 2, index);
+    }
+    frame(BVLC_UNICAST, NPDU_EXPECTING_REPLY, &apdu)
+}
+
+// ---- decoding ----
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Application,
+    Context,
+    Opening,
+    Closing,
+}
+
+struct Tag {
+    number: u8,
+    kind: TagKind,
+    /// Content length, or for application boolean the value itself.
+    len: u32,
+}
+
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Result<u8, Error> {
+        let b = *self.buf.get(self.pos).ok_or(Error::Truncated)?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let end = self.pos.checked_add(n).ok_or(Error::Truncated)?;
+        let s = self.buf.get(self.pos..end).ok_or(Error::Truncated)?;
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn tag(&mut self) -> Result<Tag, Error> {
+        let first = self.byte()?;
+        let mut number = first >> 4;
+        if number == 0x0F {
+            number = self.byte()?;
+        }
+        let context = first & 0x08 != 0;
+        let lvt = first & 0x07;
+        if context && lvt == 6 {
+            return Ok(Tag { number, kind: TagKind::Opening, len: 0 });
+        }
+        if context && lvt == 7 {
+            return Ok(Tag { number, kind: TagKind::Closing, len: 0 });
+        }
+        let len = if lvt == 5 {
+            match self.byte()? {
+                254 => u32::from(u16::from_be_bytes(self.array::<2>()?)),
+                255 => u32::from_be_bytes(self.array::<4>()?),
+                n => u32::from(n),
+            }
+        } else {
+            u32::from(lvt)
+        };
+        Ok(Tag { number, kind: if context { TagKind::Context } else { TagKind::Application }, len })
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        self.take(N)?.try_into().map_err(|_| Error::Truncated)
+    }
+
+    fn content(&mut self, len: u32) -> Result<&'a [u8], Error> {
+        self.take(usize::try_from(len).map_err(|_| Error::Truncated)?)
+    }
+}
+
+fn be_unsigned(bytes: &[u8]) -> Result<u64, Error> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return Err(Error::Malformed("unsigned length"));
+    }
+    Ok(bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
+}
+
+fn be_signed(bytes: &[u8]) -> Result<i64, Error> {
+    let raw = be_unsigned(bytes)?;
+    let shift = 64 - 8 * bytes.len() as u32;
+    Ok(((raw << shift) as i64) >> shift)
+}
+
+fn application_value(r: &mut Reader<'_>, tag: &Tag) -> Result<Value, Error> {
+    if tag.number == 1 {
+        return Ok(Value::Boolean(tag.len != 0));
+    }
+    let bytes = r.content(tag.len)?;
+    let four = || -> Result<[u8; 4], Error> { bytes.try_into().map_err(|_| Error::Malformed("4-octet value")) };
+    Ok(match tag.number {
+        0 => Value::Null,
+        2 => Value::Unsigned(be_unsigned(bytes)?),
+        3 => Value::Signed(be_signed(bytes)?),
+        4 => Value::Real(f32::from_be_bytes(four()?)),
+        5 => Value::Double(f64::from_be_bytes(bytes.try_into().map_err(|_| Error::Malformed("double"))?)),
+        6 => Value::OctetString(bytes.to_vec()),
+        7 => {
+            let (charset, text) = bytes.split_first().ok_or(Error::Malformed("character string"))?;
+            if *charset != 0 {
+                return Err(Error::Unsupported("character set other than UTF-8"));
+            }
+            Value::CharacterString(String::from_utf8_lossy(text).into_owned())
+        }
+        8 => {
+            let (unused, rest) = bytes.split_first().ok_or(Error::Malformed("bit string"))?;
+            Value::BitString { unused_bits: *unused, bytes: rest.to_vec() }
+        }
+        9 => Value::Enumerated(be_unsigned(bytes)?),
+        10 => Value::Date(four()?),
+        11 => Value::Time(four()?),
+        12 => Value::ObjectId(ObjectId::from_u32(u32::from_be_bytes(four()?))),
+        _ => return Err(Error::Unsupported("application tag")),
+    })
+}
+
+fn expect_context_unsigned(r: &mut Reader<'_>, number: u8) -> Result<u64, Error> {
+    let tag = r.tag()?;
+    if tag.kind != TagKind::Context || tag.number != number {
+        return Err(Error::Malformed("context tag"));
+    }
+    be_unsigned(r.content(tag.len)?)
+}
+
+fn expect_application(r: &mut Reader<'_>) -> Result<Value, Error> {
+    let tag = r.tag()?;
+    if tag.kind != TagKind::Application {
+        return Err(Error::Malformed("expected application tag"));
+    }
+    application_value(r, &tag)
+}
+
+fn as_unsigned(value: Value) -> Result<u64, Error> {
+    match value {
+        Value::Unsigned(v) | Value::Enumerated(v) => Ok(v),
+        _ => Err(Error::Malformed("expected unsigned")),
+    }
+}
+
+fn read_property_ack(r: &mut Reader<'_>, invoke_id: u8) -> Result<Message, Error> {
+    let tag = r.tag()?;
+    if tag.kind != TagKind::Context || tag.number != 0 || tag.len != 4 {
+        return Err(Error::Malformed("object identifier"));
+    }
+    let object = ObjectId::from_u32(u32::from_be_bytes(r.array::<4>()?));
+    let property = u32::try_from(expect_context_unsigned(r, 1)?).map_err(|_| Error::Malformed("property id"))?;
+    let mut array_index = None;
+    let mut tag = r.tag()?;
+    if tag.kind == TagKind::Context && tag.number == 2 {
+        let idx = be_unsigned(r.content(tag.len)?)?;
+        array_index = Some(u32::try_from(idx).map_err(|_| Error::Malformed("array index"))?);
+        tag = r.tag()?;
+    }
+    if tag.kind != TagKind::Opening || tag.number != 3 {
+        return Err(Error::Malformed("property value"));
+    }
+    let mut values = Vec::new();
+    loop {
+        let tag = r.tag()?;
+        match tag.kind {
+            TagKind::Closing if tag.number == 3 => break,
+            TagKind::Application => values.push(application_value(r, &tag)?),
+            _ => return Err(Error::Unsupported("constructed property value")),
+        }
+    }
+    Ok(Message::ReadPropertyAck { invoke_id, object, property, array_index, values })
+}
+
+/// Parses one BACnet/IP datagram. Frames routed through other networks are read too.
+pub fn decode(datagram: &[u8]) -> Result<Message, Error> {
+    if datagram.len() > MAX_FRAME {
+        return Err(Error::TooLarge);
+    }
+    let mut r = Reader { buf: datagram, pos: 0 };
+    if r.byte()? != BVLC_TYPE {
+        return Err(Error::NotBacnetIp);
+    }
+    let function = r.byte()?;
+    let declared = usize::from(u16::from_be_bytes(r.array::<2>()?));
+    if declared != datagram.len() {
+        return Err(Error::Malformed("BVLC length"));
+    }
+    match function {
+        BVLC_UNICAST | BVLC_BROADCAST => {}
+        // Forwarded-NPDU carries the original sender's 6-octet address first.
+        0x04 => {
+            r.take(6)?;
+        }
+        _ => return Err(Error::Unsupported("BVLC function")),
+    }
+    if r.byte()? != NPDU_VERSION {
+        return Err(Error::Malformed("NPDU version"));
+    }
+    let control = r.byte()?;
+    if control & 0x80 != 0 {
+        return Err(Error::Unsupported("network layer message"));
+    }
+    if control & 0x20 != 0 {
+        r.take(2)?;
+        let dlen = r.byte()?;
+        r.take(usize::from(dlen))?;
+    }
+    if control & 0x08 != 0 {
+        r.take(2)?;
+        let slen = r.byte()?;
+        r.take(usize::from(slen))?;
+    }
+    if control & 0x20 != 0 {
+        r.byte()?; // hop count
+    }
+    let first = r.byte()?;
+    match first >> 4 {
+        PDU_UNCONFIRMED => {
+            if r.byte()? != SERVICE_I_AM {
+                return Ok(Message::Other { pdu_type: PDU_UNCONFIRMED });
+            }
+            let device = match expect_application(&mut r)? {
+                Value::ObjectId(id) => id,
+                _ => return Err(Error::Malformed("I-Am device id")),
+            };
+            let max_apdu = as_unsigned(expect_application(&mut r)?)?;
+            let segmentation = as_unsigned(expect_application(&mut r)?)?;
+            let vendor_id = as_unsigned(expect_application(&mut r)?)?;
+            Ok(Message::IAm(IAm { device, max_apdu, segmentation, vendor_id }))
+        }
+        PDU_COMPLEX_ACK => {
+            if first & 0x08 != 0 {
+                return Err(Error::Unsupported("segmented answer"));
+            }
+            let invoke_id = r.byte()?;
+            match r.byte()? {
+                SERVICE_READ_PROPERTY => read_property_ack(&mut r, invoke_id),
+                _ => Ok(Message::Other { pdu_type: PDU_COMPLEX_ACK }),
+            }
+        }
+        PDU_ERROR => {
+            let invoke_id = r.byte()?;
+            let service = r.byte()?;
+            let class = as_unsigned(expect_application(&mut r)?)?;
+            let code = as_unsigned(expect_application(&mut r)?)?;
+            Ok(Message::Error { invoke_id, service, class, code })
+        }
+        PDU_REJECT => Ok(Message::Reject { invoke_id: r.byte()?, reason: r.byte()? }),
+        PDU_ABORT => Ok(Message::Abort { invoke_id: r.byte()?, reason: r.byte()? }),
+        other => Ok(Message::Other { pdu_type: other }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_header(function: u8, body: &[u8]) -> Vec<u8> {
+        let len = (body.len() + 4) as u16;
+        let mut out = vec![BVLC_TYPE, function];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn i_am_reads_back_the_device() {
+        // NPDU, unconfirmed I-Am, device 260001, max APDU 1476, no segmentation (3), vendor 24.
+        let body = [0x01, 0x00, 0x10, 0x00, 0xC4, 0x02, 0x03, 0xF7, 0xA1, 0x22, 0x05, 0xC4, 0x91, 0x03, 0x21, 0x18];
+        let Message::IAm(iam) = decode(&with_header(BVLC_BROADCAST, &body)).unwrap() else { panic!("not I-Am") };
+        assert_eq!(iam.device, ObjectId::new(object_type::DEVICE, 260_001).unwrap());
+        assert_eq!(iam.vendor_id, 24);
+    }
+
+    #[test]
+    fn read_property_ack_returns_the_value() {
+        // Answer for analog-input 3, present-value, REAL 72.5.
+        let mut body = vec![0x01, 0x00, 0x30, 0x07, 0x0C, 0x0C, 0x00, 0x00, 0x00, 0x03, 0x19, 0x55, 0x3E, 0x44];
+        body.extend_from_slice(&72.5f32.to_be_bytes());
+        body.push(0x3F);
+        let msg = decode(&with_header(BVLC_UNICAST, &body)).unwrap();
+        let Message::ReadPropertyAck { invoke_id, object, property, values, .. } = msg else { panic!("not an ack") };
+        assert_eq!(invoke_id, 7);
+        assert_eq!(object, ObjectId::new(object_type::ANALOG_INPUT, 3).unwrap());
+        assert_eq!(property, property::PRESENT_VALUE);
+        assert_eq!(values, vec![Value::Real(72.5)]);
+    }
+
+    #[test]
+    fn requests_carry_their_own_length() {
+        let id = ObjectId::new(object_type::DEVICE, 4_194_302).unwrap();
+        for frame in
+            [encode_who_is(None).unwrap(), encode_who_is(Some((1, 4_194_303))).unwrap(), encode_read_property(1, id, property::OBJECT_LIST, Some(0)).unwrap()]
+        {
+            assert_eq!(usize::from(u16::from_be_bytes([frame[2], frame[3]])), frame.len());
+        }
+    }
+
+    #[test]
+    fn hostile_input_is_refused_not_panicked() {
+        let ok = with_header(BVLC_UNICAST, &[0x01, 0x00, 0x30, 0x07, 0x0C, 0x0C, 0, 0, 0, 3, 0x19, 0x55, 0x3E, 0x44, 0, 0, 0, 0, 0x3F]);
+        for cut in 0..ok.len() {
+            let mut short = ok[..cut].to_vec();
+            if short.len() >= 4 {
+                let len = short.len() as u16;
+                short[2..4].copy_from_slice(&len.to_be_bytes());
+            }
+            assert!(decode(&short).is_err(), "cut at {cut} accepted");
+        }
+        assert!(decode(&[0x81, 0x0A, 0xFF, 0xFF]).is_err());
+        assert!(decode(&vec![0x81; MAX_FRAME + 1]).is_err());
+        let ext = with_header(BVLC_UNICAST, &[0x01, 0x00, 0x30, 0x07, 0x0C, 0x0C, 0, 0, 0, 3, 0x19, 0x55, 0x3E, 0x75, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(decode(&ext).is_err());
+    }
+}

@@ -1428,6 +1428,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-anything-bacnet"
+version = "0.7.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-anything-cli"
 version = "0.7.0"
 dependencies = [
