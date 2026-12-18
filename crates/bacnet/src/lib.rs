@@ -6,6 +6,8 @@
 
 use serde::Serialize;
 
+pub mod mstp;
+
 /// UDP port BACnet/IP uses unless a site changes it (0xBAC0).
 pub const DEFAULT_PORT: u16 = 47808;
 
@@ -401,6 +403,15 @@ pub fn decode(datagram: &[u8]) -> Result<Message, Error> {
         }
         _ => return Err(Error::Unsupported("BVLC function")),
     }
+    decode_npdu_from(&mut r)
+}
+
+/// Parses one NPDU without a BACnet/IP header, as carried in an MS/TP data frame.
+pub fn decode_npdu(npdu: &[u8]) -> Result<Message, Error> {
+    decode_npdu_from(&mut Reader { buf: npdu, pos: 0 })
+}
+
+fn decode_npdu_from(r: &mut Reader<'_>) -> Result<Message, Error> {
     if r.byte()? != NPDU_VERSION {
         return Err(Error::Malformed("NPDU version"));
     }
@@ -427,13 +438,13 @@ pub fn decode(datagram: &[u8]) -> Result<Message, Error> {
             if r.byte()? != SERVICE_I_AM {
                 return Ok(Message::Other { pdu_type: PDU_UNCONFIRMED });
             }
-            let device = match expect_application(&mut r)? {
+            let device = match expect_application(r)? {
                 Value::ObjectId(id) => id,
                 _ => return Err(Error::Malformed("I-Am device id")),
             };
-            let max_apdu = as_unsigned(expect_application(&mut r)?)?;
-            let segmentation = as_unsigned(expect_application(&mut r)?)?;
-            let vendor_id = as_unsigned(expect_application(&mut r)?)?;
+            let max_apdu = as_unsigned(expect_application(r)?)?;
+            let segmentation = as_unsigned(expect_application(r)?)?;
+            let vendor_id = as_unsigned(expect_application(r)?)?;
             Ok(Message::IAm(IAm { device, max_apdu, segmentation, vendor_id }))
         }
         PDU_COMPLEX_ACK => {
@@ -442,15 +453,15 @@ pub fn decode(datagram: &[u8]) -> Result<Message, Error> {
             }
             let invoke_id = r.byte()?;
             match r.byte()? {
-                SERVICE_READ_PROPERTY => read_property_ack(&mut r, invoke_id),
+                SERVICE_READ_PROPERTY => read_property_ack(r, invoke_id),
                 _ => Ok(Message::Other { pdu_type: PDU_COMPLEX_ACK }),
             }
         }
         PDU_ERROR => {
             let invoke_id = r.byte()?;
             let service = r.byte()?;
-            let class = as_unsigned(expect_application(&mut r)?)?;
-            let code = as_unsigned(expect_application(&mut r)?)?;
+            let class = as_unsigned(expect_application(r)?)?;
+            let code = as_unsigned(expect_application(r)?)?;
             Ok(Message::Error { invoke_id, service, class, code })
         }
         PDU_REJECT => Ok(Message::Reject { invoke_id: r.byte()?, reason: r.byte()? }),
