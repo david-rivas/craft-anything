@@ -82,7 +82,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "packets_mstp_files_backup",
             "Back up a BACnet MS/TP controller's files",
-            "Join a BACnet MS/TP bus at a free address (mac) and copy every file object of one controller (device_mac) with AtomicReadFile (stream access, read only) into out_dir, one .bin per file, with its size and SHA-256. The bytes are saved as they are, not decoded: a vendor's program file stays in the vendor's format. Listens 3 seconds first and sends nothing if mac is in use. Writes nothing to the controller.",
+            "Join a BACnet MS/TP bus at a free address (mac) and copy every file object of one controller (device_mac) with AtomicReadFile (stream access, read only) into out_dir, one .bin per file, with its size and SHA-256. Files whose name contains a word in skip (default ROC) are left alone. The bytes are saved as they are, not decoded: a vendor's program file stays in the vendor's format. Listens 3 seconds first and sends nothing if mac is in use. Writes nothing to the controller.",
             "Save a copy of the files a building controller keeps, such as its program file.",
             Toolset::Formats,
             Effects::MUTATES_SESSION.union(Effects::ACCESSES_NETWORK).union(Effects::WRITES_FILESYSTEM),
@@ -1033,12 +1033,19 @@ pub struct BackupParams {
     pub device_instance: Option<u32>,
     /// Absolute folder to save the files in; created when missing.
     pub out_dir: String,
+    /// Files whose name contains any of these words (any case) are skipped; default ["ROC"].
+    #[serde(default = "default_backup_skip")]
+    pub skip: Vec<String>,
     /// Largest file to copy, in bytes (default 4 MiB, at most 16 MiB).
     #[serde(default = "default_backup_max")]
     pub max_file_bytes: u32,
     /// Longest time on the bus, 10 to 900 seconds (default 600). It stops sooner when done.
     #[serde(default = "default_backup_seconds")]
     pub seconds: u32,
+}
+
+fn default_backup_skip() -> Vec<String> {
+    vec!["ROC".into()]
 }
 
 fn default_backup_max() -> u32 {
@@ -1132,6 +1139,11 @@ fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
             Some(craft_anything_bacnet::Value::CharacterString(s)) => s,
             _ => format!("file{}", f.instance),
         };
+        let lower = name.to_lowercase();
+        if p.skip.iter().any(|w| !w.is_empty() && lower.contains(&w.to_lowercase())) {
+            saved.push(json!({"file_instance": f.instance, "name": name, "skipped": true}));
+            continue;
+        }
         let size =
             match first(bus.request(ctx, p.device_mac, &|n| craft_anything_bacnet::read_property_npdu(n, *f, property::FILE_SIZE, None), deadline, &mut id)?) {
                 Some(craft_anything_bacnet::Value::Unsigned(n)) => Some(n),
@@ -1218,7 +1230,8 @@ fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         }
         None => {
             let ok = saved.iter().filter(|s| s["complete"] == true).count();
-            format!("Found {} file(s) on device {instance}; copied {ok} completely into {}.", files.len(), out.display())
+            let skipped = saved.iter().filter(|s| s["skipped"] == true).count();
+            format!("Found {} file(s) on device {instance}; skipped {skipped}; copied {ok} completely into {}.", files.len(), out.display())
         }
     };
     let e = builder(ctx, "packets_mstp_files_backup", port_subject(&p.port), params_json(&p))
