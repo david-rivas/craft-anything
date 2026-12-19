@@ -188,9 +188,15 @@ fn frame(function: u8, npdu_control: u8, apdu: &[u8]) -> Result<Vec<u8>, Error> 
     Ok(out)
 }
 
-/// A local broadcast Who-Is, optionally limited to a device instance range.
+/// A local broadcast Who-Is over BACnet/IP, optionally limited to a device instance range.
 pub fn encode_who_is(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
-    let mut apdu = vec![PDU_UNCONFIRMED << 4, SERVICE_WHO_IS];
+    let npdu = who_is_npdu(range)?;
+    frame(BVLC_BROADCAST, 0x00, npdu.get(2..).unwrap_or(&[]))
+}
+
+/// A Who-Is NPDU with no BACnet/IP header, for an MS/TP data frame.
+pub fn who_is_npdu(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
+    let mut apdu = vec![NPDU_VERSION, 0x00, PDU_UNCONFIRMED << 4, SERVICE_WHO_IS];
     if let Some((low, high)) = range {
         if low > high || high > ObjectId::INSTANCE_MASK {
             return Err(Error::Malformed("device range"));
@@ -198,7 +204,7 @@ pub fn encode_who_is(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
         push_context_unsigned(&mut apdu, 0, low);
         push_context_unsigned(&mut apdu, 1, high);
     }
-    frame(BVLC_BROADCAST, 0x00, &apdu)
+    Ok(apdu)
 }
 
 /// A unicast ReadProperty request. Asks for answers of up to 1476 octets, unsegmented.

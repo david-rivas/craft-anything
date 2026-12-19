@@ -1,5 +1,6 @@
-//! Serial ports, opened only to listen. Used to hear a BACnet MS/TP bus through a USB to RS-485
-//! adapter: this module has no way to write, so a listener can never disturb the bus.
+//! Serial ports, for a BACnet MS/TP bus through a USB to RS-485 adapter. [`Listener`] has no way
+//! to write, so a listener can never disturb the bus; [`Port`] also writes, for a tool that has
+//! been asked to send.
 
 use std::io;
 use std::path::PathBuf;
@@ -13,6 +14,26 @@ pub fn ports() -> io::Result<Vec<PathBuf>> {
 /// A port opened for reading only, at 8 data bits, no parity, 1 stop bit, no flow control.
 pub struct Listener {
     port: serial2::SerialPort,
+}
+
+/// A port that reads and writes, set up like [`Listener`].
+pub struct Port {
+    listener: Listener,
+}
+
+impl Port {
+    pub fn open(name: &str, baud: u32, wait: Duration) -> io::Result<Self> {
+        Ok(Self { listener: Listener::open(name, baud, wait)? })
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.listener.read(buf)
+    }
+
+    /// Sends all of `bytes` in one write, so frames sent together leave back to back.
+    pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        self.listener.port.write_all(bytes)
+    }
 }
 
 impl Listener {

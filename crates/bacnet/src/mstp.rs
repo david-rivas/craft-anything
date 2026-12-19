@@ -1,7 +1,8 @@
 //! BACnet MS/TP framing (ASHRAE 135 clause 9) for listening on an RS-485 bus.
 //!
-//! [`Receiver`] turns bytes read from a serial port into frames and checks both CRCs. It only
-//! reads: nothing here builds a token or answers a poll, so a listener never joins the ring.
+//! [`Receiver`] turns bytes read from a serial port into frames and checks both CRCs.
+//! [`WhoIsStation`] is the smallest master that can ask who is on the bus: it answers a poll for
+//! its own address, and when handed the token sends one Who-Is and passes the token on.
 
 use serde::Serialize;
 
@@ -222,6 +223,99 @@ impl Receiver {
     }
 }
 
+/// A short-lived master that joins the token ring only to broadcast one Who-Is.
+///
+/// It stays quiet until [`WhoIsStation::arm`], so the caller can first listen and learn which
+/// addresses are in use. It refuses to speak if another station uses its address. On each token
+/// it passes the token to the next master it has heard, as clause 9 asks, so the ring keeps every
+/// station it had. It sends nothing but poll replies, the one Who-Is and token passes.
+#[derive(Debug, Clone)]
+pub struct WhoIsStation {
+    mac: u8,
+    who_is: Vec<u8>,
+    armed: bool,
+    pub masters: std::collections::BTreeSet<u8>,
+    pub conflict: bool,
+    pub polls_answered: u64,
+    pub tokens: u64,
+    pub who_is_sent: bool,
+}
+
+/// Highest master address MS/TP allows.
+pub const MAX_MASTER: u8 = 127;
+
+impl WhoIsStation {
+    /// `mac` must be a master address (0 to 127); `who_is` is the NPDU to broadcast.
+    pub fn new(mac: u8, who_is: Vec<u8>) -> Option<Self> {
+        (mac <= MAX_MASTER && who_is.len() <= MAX_DATA).then(|| Self {
+            mac,
+            who_is,
+            armed: false,
+            masters: Default::default(),
+            conflict: false,
+            polls_answered: 0,
+            tokens: 0,
+            who_is_sent: false,
+        })
+    }
+
+    /// Lets the station answer polls and take the token from now on.
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// The master after ours in address order, wrapping; the poller when it is the only one heard.
+    fn next_station(&self, from: u8) -> u8 {
+        self.masters.range(self.mac.saturating_add(1)..).next().or_else(|| self.masters.iter().next()).copied().unwrap_or(from)
+    }
+
+    fn frame(&self, frame_type: FrameType, destination: u8, data: Vec<u8>) -> Vec<u8> {
+        encode(&Frame { frame_type, destination, source: self.mac, data }).unwrap_or_default()
+    }
+
+    /// Looks at one frame from the bus and returns the bytes to send now (often none).
+    pub fn on_frame(&mut self, f: &Frame) -> Vec<u8> {
+        if f.source == self.mac {
+            // Our own frames come back only when the adapter echoes; before we spoke it is
+            // another station on our address.
+            if !self.armed || (self.polls_answered == 0 && self.tokens == 0) {
+                self.conflict = true;
+            }
+            return Vec::new();
+        }
+        if matches!(f.frame_type, FrameType::Token | FrameType::PollForMaster) && f.source <= MAX_MASTER {
+            self.masters.insert(f.source);
+        }
+        if f.frame_type == FrameType::Token && f.destination <= MAX_MASTER && f.destination != self.mac {
+            self.masters.insert(f.destination);
+        }
+        if self.masters.contains(&self.mac) {
+            self.conflict = true;
+        }
+        if !self.armed || self.conflict || f.destination != self.mac {
+            return Vec::new();
+        }
+        match f.frame_type {
+            FrameType::PollForMaster => {
+                self.polls_answered += 1;
+                self.frame(FrameType::ReplyToPollForMaster, f.source, Vec::new())
+            }
+            FrameType::Token => {
+                self.tokens += 1;
+                let mut out = Vec::new();
+                if !self.who_is_sent {
+                    self.who_is_sent = true;
+                    out = self.frame(FrameType::DataNotExpectingReply, 0xFF, self.who_is.clone());
+                }
+                let next = self.next_station(f.source);
+                out.extend(self.frame(FrameType::Token, next, Vec::new()));
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +374,39 @@ mod tests {
         let got = Receiver::new().push(&encode(&f).unwrap());
         assert!(got[0].frame_type.carries_npdu());
         assert!(matches!(crate::decode_npdu(&got[0].data), Ok(crate::Message::IAm(_))));
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Frame> {
+        Receiver::new().push(bytes)
+    }
+
+    fn token(src: u8, dst: u8) -> Frame {
+        Frame { frame_type: FrameType::Token, destination: dst, source: src, data: vec![] }
+    }
+
+    #[test]
+    fn station_answers_a_poll_then_sends_who_is_once_and_keeps_the_ring() {
+        let who_is = crate::who_is_npdu(None).unwrap();
+        let mut st = WhoIsStation::new(3, who_is.clone()).unwrap();
+        // Before arming it learns the ring (masters 1 and 5) and stays silent.
+        assert!(st.on_frame(&token(1, 5)).is_empty());
+        assert!(st.on_frame(&Frame { frame_type: FrameType::PollForMaster, destination: 3, source: 1, data: vec![] }).is_empty());
+        st.arm();
+        let reply = decode_all(&st.on_frame(&Frame { frame_type: FrameType::PollForMaster, destination: 3, source: 1, data: vec![] }));
+        assert_eq!(reply, vec![Frame { frame_type: FrameType::ReplyToPollForMaster, destination: 1, source: 3, data: vec![] }]);
+        let first = decode_all(&st.on_frame(&token(1, 3)));
+        assert_eq!(first[0], Frame { frame_type: FrameType::DataNotExpectingReply, destination: 0xFF, source: 3, data: who_is });
+        // The token goes on to 5, not back to 1, so station 5 stays in the ring.
+        assert_eq!(first[1], token(3, 5));
+        assert_eq!(decode_all(&st.on_frame(&token(1, 3))), vec![token(3, 5)]);
+    }
+
+    #[test]
+    fn station_stays_silent_when_its_address_is_taken() {
+        let mut st = WhoIsStation::new(1, crate::who_is_npdu(None).unwrap()).unwrap();
+        st.on_frame(&Frame { frame_type: FrameType::PollForMaster, destination: 2, source: 1, data: vec![] });
+        st.arm();
+        assert!(st.conflict);
+        assert!(st.on_frame(&token(9, 1)).is_empty());
     }
 }
