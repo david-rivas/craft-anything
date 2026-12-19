@@ -3,6 +3,7 @@
 //! [`Receiver`] turns bytes read from a serial port into frames and checks both CRCs.
 //! [`WhoIsStation`] is the smallest master that can ask who is on the bus: it answers a poll for
 //! its own address, and when handed the token sends one Who-Is and passes the token on.
+//! [`Client`] sends confirmed requests (such as ReadProperty) to one device, one per token.
 
 use serde::Serialize;
 
@@ -223,44 +224,31 @@ impl Receiver {
     }
 }
 
-/// A short-lived master that joins the token ring only to broadcast one Who-Is.
+/// Highest master address MS/TP allows.
+pub const MAX_MASTER: u8 = 127;
+
+/// What a short-lived master knows about the token ring, shared by [`WhoIsStation`] and
+/// [`Client`].
 ///
-/// It stays quiet until [`WhoIsStation::arm`], so the caller can first listen and learn which
-/// addresses are in use. It refuses to speak if another station uses its address. On each token
-/// it passes the token to the next master it has heard, as clause 9 asks, so the ring keeps every
-/// station it had. It sends nothing but poll replies, the one Who-Is and token passes.
+/// It stays quiet until [`Ring::arm`], so the caller can first listen and learn which addresses
+/// are in use, and refuses to speak if another station uses its address. On a token it passes the
+/// token to the next master it has heard, as clause 9 asks, so the ring keeps every station.
 #[derive(Debug, Clone)]
-pub struct WhoIsStation {
-    mac: u8,
-    who_is: Vec<u8>,
+pub struct Ring {
+    pub mac: u8,
     armed: bool,
     pub masters: std::collections::BTreeSet<u8>,
     /// Frames from another station on our address. One could be line noise that passed the
-    /// 8-bit header CRC, so two are needed before [`WhoIsStation::conflict`] is set.
+    /// 8-bit header CRC, so two are needed before [`Ring::conflict`] is set.
     pub address_hits: u64,
     pub conflict: bool,
     pub polls_answered: u64,
     pub tokens: u64,
-    pub who_is_sent: bool,
 }
 
-/// Highest master address MS/TP allows.
-pub const MAX_MASTER: u8 = 127;
-
-impl WhoIsStation {
-    /// `mac` must be a master address (0 to 127); `who_is` is the NPDU to broadcast.
-    pub fn new(mac: u8, who_is: Vec<u8>) -> Option<Self> {
-        (mac <= MAX_MASTER && who_is.len() <= MAX_DATA).then(|| Self {
-            mac,
-            who_is,
-            armed: false,
-            masters: Default::default(),
-            address_hits: 0,
-            conflict: false,
-            polls_answered: 0,
-            tokens: 0,
-            who_is_sent: false,
-        })
+impl Ring {
+    pub fn new(mac: u8) -> Option<Self> {
+        (mac <= MAX_MASTER).then(|| Self { mac, armed: false, masters: Default::default(), address_hits: 0, conflict: false, polls_answered: 0, tokens: 0 })
     }
 
     /// Lets the station answer polls and take the token from now on.
@@ -268,17 +256,17 @@ impl WhoIsStation {
         self.armed = true;
     }
 
-    /// The master after ours in address order, wrapping; the poller when it is the only one heard.
-    fn next_station(&self, from: u8) -> u8 {
+    /// The master after ours in address order, wrapping; the sender when it is the only one heard.
+    pub fn next_station(&self, from: u8) -> u8 {
         self.masters.range(self.mac.saturating_add(1)..).next().or_else(|| self.masters.iter().next()).copied().unwrap_or(from)
     }
 
-    fn frame(&self, frame_type: FrameType, destination: u8, data: Vec<u8>) -> Vec<u8> {
+    pub fn frame(&self, frame_type: FrameType, destination: u8, data: Vec<u8>) -> Vec<u8> {
         encode(&Frame { frame_type, destination, source: self.mac, data }).unwrap_or_default()
     }
 
-    /// Looks at one frame from the bus and returns the bytes to send now (often none).
-    pub fn on_frame(&mut self, f: &Frame) -> Vec<u8> {
+    /// Learns from one frame. Returns true when the frame is addressed to us and we may act on it.
+    fn observe(&mut self, f: &Frame) -> bool {
         if f.source == self.mac {
             // Our own frames come back only when the adapter echoes; before we spoke it is
             // another station on our address.
@@ -286,7 +274,7 @@ impl WhoIsStation {
                 self.address_hits += 1;
                 self.conflict |= self.address_hits >= 2;
             }
-            return Vec::new();
+            return false;
         }
         if matches!(f.frame_type, FrameType::Token | FrameType::PollForMaster) && f.source <= MAX_MASTER {
             self.masters.insert(f.source);
@@ -294,24 +282,166 @@ impl WhoIsStation {
         if f.frame_type == FrameType::Token && f.destination <= MAX_MASTER && f.destination != self.mac {
             self.masters.insert(f.destination);
         }
-        if !self.armed || self.conflict || f.destination != self.mac {
+        self.armed && !self.conflict && f.destination == self.mac
+    }
+
+    fn poll_reply(&mut self, f: &Frame) -> Vec<u8> {
+        self.polls_answered += 1;
+        self.frame(FrameType::ReplyToPollForMaster, f.source, Vec::new())
+    }
+}
+
+/// A short-lived master that joins the token ring only to broadcast one Who-Is. It sends nothing
+/// but poll replies, the one Who-Is and token passes.
+#[derive(Debug, Clone)]
+pub struct WhoIsStation {
+    pub ring: Ring,
+    who_is: Vec<u8>,
+    pub who_is_sent: bool,
+}
+
+impl WhoIsStation {
+    /// `mac` must be a master address (0 to 127); `who_is` is the NPDU to broadcast.
+    pub fn new(mac: u8, who_is: Vec<u8>) -> Option<Self> {
+        (who_is.len() <= MAX_DATA).then_some(())?;
+        Some(Self { ring: Ring::new(mac)?, who_is, who_is_sent: false })
+    }
+
+    pub fn arm(&mut self) {
+        self.ring.arm();
+    }
+
+    /// Looks at one frame from the bus and returns the bytes to send now (often none).
+    pub fn on_frame(&mut self, f: &Frame) -> Vec<u8> {
+        if !self.ring.observe(f) {
             return Vec::new();
         }
         match f.frame_type {
-            FrameType::PollForMaster => {
-                self.polls_answered += 1;
-                self.frame(FrameType::ReplyToPollForMaster, f.source, Vec::new())
-            }
+            FrameType::PollForMaster => self.ring.poll_reply(f),
             FrameType::Token => {
-                self.tokens += 1;
+                self.ring.tokens += 1;
                 let mut out = Vec::new();
                 if !self.who_is_sent {
                     self.who_is_sent = true;
-                    out = self.frame(FrameType::DataNotExpectingReply, 0xFF, self.who_is.clone());
+                    out = self.ring.frame(FrameType::DataNotExpectingReply, 0xFF, self.who_is.clone());
                 }
-                let next = self.next_station(f.source);
-                out.extend(self.frame(FrameType::Token, next, Vec::new()));
+                out.extend(self.ring.frame(FrameType::Token, self.ring.next_station(f.source), Vec::new()));
                 out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Longest wait for a device to answer a request before passing the token on. Clause 9 gives a
+/// device 250 ms to start its reply; the extra covers a USB adapter's delay.
+pub const REPLY_TIMEOUT_MS: u64 = 300;
+
+/// A short-lived master that sends confirmed requests to one device, one per token.
+///
+/// The caller queues NPDUs with [`Client::queue`]. On each token the client sends the next one as
+/// a data-expecting-reply frame, keeps the token until the device answers, says it will answer
+/// later, or [`REPLY_TIMEOUT_MS`] passes, then passes the token on. Answers addressed to us,
+/// including ones the device postponed, are collected for [`Client::take_replies`].
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub ring: Ring,
+    target: u8,
+    queue: std::collections::VecDeque<(u8, Vec<u8>)>,
+    /// The request sent while we hold the token: its invoke id, the token's sender and the deadline.
+    waiting: Option<(u8, u8, u64)>,
+    replies: Vec<Vec<u8>>,
+    timed_out: Vec<u8>,
+    pub requests_sent: u64,
+    pub postponed: u64,
+}
+
+impl Client {
+    pub fn new(mac: u8, target: u8) -> Option<Self> {
+        (target != mac).then_some(())?;
+        Some(Self {
+            ring: Ring::new(mac)?,
+            target,
+            queue: Default::default(),
+            waiting: None,
+            replies: Vec::new(),
+            timed_out: Vec::new(),
+            requests_sent: 0,
+            postponed: 0,
+        })
+    }
+
+    pub fn arm(&mut self) {
+        self.ring.arm();
+    }
+
+    /// Adds a confirmed-request NPDU carrying `invoke_id`, to send on a later token.
+    pub fn queue(&mut self, invoke_id: u8, npdu: Vec<u8>) {
+        if npdu.len() <= MAX_DATA {
+            self.queue.push_back((invoke_id, npdu));
+        }
+    }
+
+    /// Requests not yet answered or timed out.
+    pub fn pending(&self) -> usize {
+        self.queue.len() + usize::from(self.waiting.is_some())
+    }
+
+    /// NPDUs the device sent us since the last call.
+    pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.replies)
+    }
+
+    /// Invoke ids of requests that got no answer in time, since the last call.
+    pub fn take_timed_out(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.timed_out)
+    }
+
+    fn pass_token(&mut self) -> Vec<u8> {
+        let from = self.waiting.take().map(|(_, from, _)| from).unwrap_or(self.target);
+        self.ring.frame(FrameType::Token, self.ring.next_station(from), Vec::new())
+    }
+
+    /// Looks at one frame from the bus at `now_ms` and returns the bytes to send now.
+    pub fn on_frame(&mut self, f: &Frame, now_ms: u64) -> Vec<u8> {
+        if !self.ring.observe(f) {
+            return Vec::new();
+        }
+        match f.frame_type {
+            FrameType::PollForMaster => self.ring.poll_reply(f),
+            FrameType::Token => {
+                self.ring.tokens += 1;
+                // A token while waiting means the ring moved on without us; start afresh.
+                if let Some((id, _, _)) = self.waiting.take() {
+                    self.timed_out.push(id);
+                }
+                match self.queue.pop_front() {
+                    Some((id, npdu)) => {
+                        self.requests_sent += 1;
+                        self.waiting = Some((id, f.source, now_ms + REPLY_TIMEOUT_MS));
+                        self.ring.frame(FrameType::DataExpectingReply, self.target, npdu)
+                    }
+                    None => self.ring.frame(FrameType::Token, self.ring.next_station(f.source), Vec::new()),
+                }
+            }
+            FrameType::DataNotExpectingReply if f.source == self.target => {
+                self.replies.push(f.data.clone());
+                if self.waiting.is_some() { self.pass_token() } else { Vec::new() }
+            }
+            FrameType::ReplyPostponed if f.source == self.target && self.waiting.is_some() => {
+                self.postponed += 1;
+                self.pass_token()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Call often: passes the token on when the device has not answered in time.
+    pub fn on_tick(&mut self, now_ms: u64) -> Vec<u8> {
+        match self.waiting {
+            Some((id, _, deadline)) if now_ms >= deadline => {
+                self.timed_out.push(id);
+                self.pass_token()
             }
             _ => Vec::new(),
         }
@@ -410,9 +540,44 @@ mod tests {
         // One stray frame on our address is not enough to give up; a second is.
         st.on_frame(&poll);
         st.arm();
-        assert!(!st.conflict);
+        assert!(!st.ring.conflict);
         st.on_frame(&poll);
-        assert!(st.conflict);
+        assert!(st.ring.conflict);
         assert!(st.on_frame(&token(9, 1)).is_empty());
+    }
+
+    #[test]
+    fn client_sends_one_request_per_token_and_passes_the_token_after_the_answer() {
+        let mut c = Client::new(2, 3).unwrap();
+        c.arm();
+        c.queue(1, vec![0xAA]);
+        c.queue(2, vec![0xBB]);
+        let sent = decode_all(&c.on_frame(&token(3, 2), 0));
+        assert_eq!(sent, vec![Frame { frame_type: FrameType::DataExpectingReply, destination: 3, source: 2, data: vec![0xAA] }]);
+        // Holding the token while the device answers: nothing more goes out until it does.
+        assert!(c.on_tick(100).is_empty());
+        let answer = Frame { frame_type: FrameType::DataNotExpectingReply, destination: 2, source: 3, data: vec![0x01] };
+        assert_eq!(decode_all(&c.on_frame(&answer, 120)), vec![token(2, 3)]);
+        assert_eq!(c.take_replies(), vec![vec![0x01]]);
+        // The next request waits for the next token; with no answer the token moves on in time.
+        decode_all(&c.on_frame(&token(3, 2), 200));
+        assert!(c.on_tick(200 + REPLY_TIMEOUT_MS - 1).is_empty());
+        assert_eq!(decode_all(&c.on_tick(200 + REPLY_TIMEOUT_MS)), vec![token(2, 3)]);
+        assert_eq!(c.take_timed_out(), vec![2]);
+        assert_eq!(c.pending(), 0);
+    }
+
+    #[test]
+    fn client_accepts_a_postponed_answer_later() {
+        let mut c = Client::new(2, 3).unwrap();
+        c.arm();
+        c.queue(7, vec![0xAA]);
+        c.on_frame(&token(3, 2), 0);
+        let later = Frame { frame_type: FrameType::ReplyPostponed, destination: 2, source: 3, data: vec![] };
+        assert_eq!(decode_all(&c.on_frame(&later, 10)), vec![token(2, 3)]);
+        // The answer comes when the device holds the token; we must not pass a token we lack.
+        let answer = Frame { frame_type: FrameType::DataNotExpectingReply, destination: 2, source: 3, data: vec![0x02] };
+        assert!(c.on_frame(&answer, 60).is_empty());
+        assert_eq!(c.take_replies(), vec![vec![0x02]]);
     }
 }

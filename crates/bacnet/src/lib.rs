@@ -44,11 +44,46 @@ pub mod object_type {
     pub const SCHEDULE: u16 = 17;
     pub const MULTI_STATE_VALUE: u16 = 19;
     pub const TREND_LOG: u16 = 20;
+
+    /// The standard name of an object type, or `None` for one this table doesn't list.
+    pub fn name(object_type: u16) -> Option<&'static str> {
+        Some(match object_type {
+            0 => "analog-input",
+            1 => "analog-output",
+            2 => "analog-value",
+            3 => "binary-input",
+            4 => "binary-output",
+            5 => "binary-value",
+            6 => "calendar",
+            7 => "command",
+            8 => "device",
+            9 => "event-enrollment",
+            10 => "file",
+            11 => "group",
+            12 => "loop",
+            13 => "multi-state-input",
+            14 => "multi-state-output",
+            15 => "notification-class",
+            16 => "program",
+            17 => "schedule",
+            18 => "averaging",
+            19 => "multi-state-value",
+            20 => "trend-log",
+            _ => return None,
+        })
+    }
 }
+
+/// The wildcard device instance: a device answers a request for it as if its own number was used.
+pub const WILDCARD_DEVICE: u32 = 4_194_303;
 
 /// Common property ids (ASHRAE 135 clause 21, BACnetPropertyIdentifier).
 pub mod property {
+    pub const APPLICATION_SOFTWARE_VERSION: u32 = 12;
     pub const DESCRIPTION: u32 = 28;
+    pub const FIRMWARE_REVISION: u32 = 44;
+    pub const MODEL_NAME: u32 = 70;
+    pub const VENDOR_NAME: u32 = 121;
     pub const OBJECT_LIST: u32 = 76;
     pub const OBJECT_NAME: u32 = 77;
     pub const PRESENT_VALUE: u32 = 85;
@@ -207,16 +242,30 @@ pub fn who_is_npdu(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
     Ok(apdu)
 }
 
-/// A unicast ReadProperty request. Asks for answers of up to 1476 octets, unsegmented.
+/// A unicast ReadProperty request over BACnet/IP. Asks for answers of up to 1476 octets, unsegmented.
 pub fn encode_read_property(invoke_id: u8, object: ObjectId, property: u32, array_index: Option<u32>) -> Result<Vec<u8>, Error> {
-    let mut apdu = vec![PDU_CONFIRMED << 4, 0x05, invoke_id, SERVICE_READ_PROPERTY];
+    let apdu = read_property_apdu(0x05, invoke_id, object, property, array_index);
+    frame(BVLC_UNICAST, NPDU_EXPECTING_REPLY, &apdu)
+}
+
+/// A ReadProperty NPDU for an MS/TP data frame. Asks for answers of up to 480 octets, the most
+/// an MS/TP frame carries, unsegmented.
+pub fn read_property_npdu(invoke_id: u8, object: ObjectId, property: u32, array_index: Option<u32>) -> Vec<u8> {
+    let mut npdu = vec![NPDU_VERSION, NPDU_EXPECTING_REPLY];
+    npdu.extend(read_property_apdu(0x03, invoke_id, object, property, array_index));
+    npdu
+}
+
+/// `max_apdu` is the clause 20.1.2.5 code for the largest answer we accept (3 = 480, 5 = 1476).
+fn read_property_apdu(max_apdu: u8, invoke_id: u8, object: ObjectId, property: u32, array_index: Option<u32>) -> Vec<u8> {
+    let mut apdu = vec![PDU_CONFIRMED << 4, max_apdu, invoke_id, SERVICE_READ_PROPERTY];
     apdu.push(0x0C);
     apdu.extend_from_slice(&object.to_u32().to_be_bytes());
     push_context_unsigned(&mut apdu, 1, property);
     if let Some(index) = array_index {
         push_context_unsigned(&mut apdu, 2, index);
     }
-    frame(BVLC_UNICAST, NPDU_EXPECTING_REPLY, &apdu)
+    apdu
 }
 
 // ---- decoding ----
@@ -318,10 +367,16 @@ fn application_value(r: &mut Reader<'_>, tag: &Tag) -> Result<Value, Error> {
         6 => Value::OctetString(bytes.to_vec()),
         7 => {
             let (charset, text) = bytes.split_first().ok_or(Error::Malformed("character string"))?;
-            if *charset != 0 {
-                return Err(Error::Unsupported("character set other than UTF-8"));
-            }
-            Value::CharacterString(String::from_utf8_lossy(text).into_owned())
+            Value::CharacterString(match charset {
+                0 => String::from_utf8_lossy(text).into_owned(),
+                // UCS-2, big-endian.
+                4 => char::decode_utf16(text.chunks(2).map(|c| u16::from_be_bytes([c.first().copied().unwrap_or(0), c.get(1).copied().unwrap_or(0)])))
+                    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect(),
+                // ISO 8859-1: every octet is the code point of the same number.
+                5 => text.iter().map(|b| char::from(*b)).collect(),
+                _ => return Err(Error::Unsupported("character set")),
+            })
         }
         8 => {
             let (unused, rest) = bytes.split_first().ok_or(Error::Malformed("bit string"))?;
