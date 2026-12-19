@@ -18,6 +18,7 @@ craft-pcap = { git = "https://github.com/storytold/craft-libs", rev = "763a806e4
 # internal
 craft-anything-evidence = { path = "crates/evidence" }
 craft-anything-formats = { path = "crates/formats" }
+craft-anything-bacnet = { path = "crates/bacnet" }
 craft-anything-disasm = { path = "crates/disasm" }
 craft-anything-js = { path = "crates/js" }
 craft-anything-analysis = { path = "crates/analysis" }

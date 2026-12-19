@@ -16,6 +16,7 @@ craft-anything-disasm = { workspace = true }
 craft-anything-js = { workspace = true }
 craft-anything-analysis = { workspace = true }
 craft-anything-platform = { workspace = true }
+craft-anything-bacnet = { workspace = true }
 craft-anything-engines = { workspace = true }
 craft-sniff = { workspace = true }
 serde = { workspace = true }
