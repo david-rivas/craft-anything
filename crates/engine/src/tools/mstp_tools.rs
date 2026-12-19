@@ -278,7 +278,7 @@ fn packets_mstp_who_is(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let npdu = craft_anything_bacnet::who_is_npdu(range).map_err(|e| ToolError::invalid(format!("device range: {e}")))?;
     let mut station = WhoIsStation::new(p.mac, npdu).ok_or_else(|| ToolError::invalid("mac or range out of bounds"))?;
     // A short wait per read, so a poll or the token is answered quickly.
-    let port = craft_anything_platform::serial::Port::open(&p.port, p.baud, Duration::from_millis(2)).map_err(|e| open_error(&p.port, e))?;
+    let port = craft_anything_platform::serial::Port::open(&p.port, p.baud, Duration::from_millis(5)).map_err(|e| open_error(&p.port, e))?;
     ctx.report(None, format!("Listening on {} for 3 s before joining at address {}", p.port, p.mac));
 
     let mut rx = Receiver::new();
@@ -288,6 +288,9 @@ fn packets_mstp_who_is(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let arm_at = start + Duration::from_secs(3);
     let deadline = start + Duration::from_secs(u64::from(p.seconds));
     let mut armed = false;
+    // The first frames and any on our address, for diagnosing a bus that behaves unexpectedly.
+    let mut trace: Vec<Value> = Vec::new();
+    let mut on_our_address: Vec<Value> = Vec::new();
     while Instant::now() < deadline && t.bytes < MAX_BYTES {
         ctx.cancel.check()?;
         if !armed && Instant::now() >= arm_at {
@@ -302,12 +305,17 @@ fn packets_mstp_who_is(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
             if !reply.is_empty() {
                 port.write_all(&reply).map_err(|e| ToolError::io(&p.port, e))?;
             }
-            if f.source != p.mac {
+            let entry = || json!({"ms": start.elapsed().as_millis() as u64, "type": f.frame_type, "destination": f.destination, "source": f.source, "data_bytes": f.data.len(), "we_sent": reply.len()});
+            if trace.len() < 40 {
+                trace.push(entry());
+            }
+            if f.source == p.mac {
+                if on_our_address.len() < 10 {
+                    on_our_address.push(entry());
+                }
+            } else {
                 t.add(&f);
             }
-        }
-        if station.conflict {
-            break;
         }
     }
 
@@ -315,7 +323,13 @@ fn packets_mstp_who_is(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let mut lims = Vec::new();
     t.wiring_limits(errors, &mut lims);
     let summary = if station.conflict {
-        lims.push(Limitation::new("address_in_use", format!("Another station uses address {}; nothing was sent. Pick an address no one uses.", p.mac)));
+        lims.push(Limitation::new(
+            "address_in_use",
+            format!(
+                "Frames from another station on address {} arrived before we spoke (see frames_on_our_address); nothing was sent. Pick an address no one uses.",
+                p.mac
+            ),
+        ));
         format!("Address {} is already in use on the bus, so nothing was sent.", p.mac)
     } else if !station.who_is_sent {
         lims.push(Limitation::new(
@@ -342,6 +356,8 @@ fn packets_mstp_who_is(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     result["tokens_received"] = json!(station.tokens);
     result["who_is_sent"] = json!(station.who_is_sent);
     result["address_in_use"] = json!(station.conflict);
+    result["frames_on_our_address"] = json!(on_our_address);
+    result["first_frames"] = json!(trace);
     let e = builder(ctx, "packets_mstp_who_is", port_subject(&p.port), params_json(&p))
         .result(result)
         .summary(summary)

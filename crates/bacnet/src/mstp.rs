@@ -235,6 +235,9 @@ pub struct WhoIsStation {
     who_is: Vec<u8>,
     armed: bool,
     pub masters: std::collections::BTreeSet<u8>,
+    /// Frames from another station on our address. One could be line noise that passed the
+    /// 8-bit header CRC, so two are needed before [`WhoIsStation::conflict`] is set.
+    pub address_hits: u64,
     pub conflict: bool,
     pub polls_answered: u64,
     pub tokens: u64,
@@ -252,6 +255,7 @@ impl WhoIsStation {
             who_is,
             armed: false,
             masters: Default::default(),
+            address_hits: 0,
             conflict: false,
             polls_answered: 0,
             tokens: 0,
@@ -278,8 +282,9 @@ impl WhoIsStation {
         if f.source == self.mac {
             // Our own frames come back only when the adapter echoes; before we spoke it is
             // another station on our address.
-            if !self.armed || (self.polls_answered == 0 && self.tokens == 0) {
-                self.conflict = true;
+            if self.polls_answered == 0 && self.tokens == 0 {
+                self.address_hits += 1;
+                self.conflict |= self.address_hits >= 2;
             }
             return Vec::new();
         }
@@ -288,9 +293,6 @@ impl WhoIsStation {
         }
         if f.frame_type == FrameType::Token && f.destination <= MAX_MASTER && f.destination != self.mac {
             self.masters.insert(f.destination);
-        }
-        if self.masters.contains(&self.mac) {
-            self.conflict = true;
         }
         if !self.armed || self.conflict || f.destination != self.mac {
             return Vec::new();
@@ -404,8 +406,12 @@ mod tests {
     #[test]
     fn station_stays_silent_when_its_address_is_taken() {
         let mut st = WhoIsStation::new(1, crate::who_is_npdu(None).unwrap()).unwrap();
-        st.on_frame(&Frame { frame_type: FrameType::PollForMaster, destination: 2, source: 1, data: vec![] });
+        let poll = Frame { frame_type: FrameType::PollForMaster, destination: 2, source: 1, data: vec![] };
+        // One stray frame on our address is not enough to give up; a second is.
+        st.on_frame(&poll);
         st.arm();
+        assert!(!st.conflict);
+        st.on_frame(&poll);
         assert!(st.conflict);
         assert!(st.on_frame(&token(9, 1)).is_empty());
     }
