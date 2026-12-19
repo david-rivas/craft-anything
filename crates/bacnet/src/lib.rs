@@ -40,7 +40,9 @@ pub mod object_type {
     pub const BINARY_OUTPUT: u16 = 4;
     pub const BINARY_VALUE: u16 = 5;
     pub const DEVICE: u16 = 8;
+    pub const FILE: u16 = 10;
     pub const MULTI_STATE_INPUT: u16 = 13;
+    pub const PROGRAM: u16 = 16;
     pub const SCHEDULE: u16 = 17;
     pub const MULTI_STATE_VALUE: u16 = 19;
     pub const TREND_LOG: u16 = 20;
@@ -81,7 +83,12 @@ pub const WILDCARD_DEVICE: u32 = 4_194_303;
 pub mod property {
     pub const APPLICATION_SOFTWARE_VERSION: u32 = 12;
     pub const DESCRIPTION: u32 = 28;
+    pub const FILE_SIZE: u32 = 42;
+    pub const FILE_TYPE: u32 = 43;
     pub const FIRMWARE_REVISION: u32 = 44;
+    pub const INSTANCE_OF: u32 = 48;
+    pub const PROGRAM_STATE: u32 = 92;
+    pub const MODIFICATION_DATE: u32 = 149;
     pub const MODEL_NAME: u32 = 70;
     pub const VENDOR_NAME: u32 = 121;
     pub const OBJECT_LIST: u32 = 76;

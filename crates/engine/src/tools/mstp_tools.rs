@@ -200,6 +200,27 @@ fn value_json(v: &craft_anything_bacnet::Value) -> Value {
     }
 }
 
+/// A BACnetDateTime (a Date then a Time) as text, `?` for fields the device left unspecified.
+fn date_time_text(values: Option<&Vec<craft_anything_bacnet::Value>>) -> Option<String> {
+    use craft_anything_bacnet::Value as V;
+    let [V::Date([y, mo, d, _]), V::Time([h, mi, sec, _])] = values?.as_slice() else { return None };
+    let f = |v: u8, w: usize| if v == 255 { "?".repeat(w) } else { format!("{v:0w$}") };
+    let year = if *y == 255 { "????".to_string() } else { (1900 + u32::from(*y)).to_string() };
+    Some(format!("{year}-{}-{} {}:{}:{}", f(*mo, 2), f(*d, 2), f(*h, 2), f(*mi, 2), f(*sec, 2)))
+}
+
+fn program_state_name(state: u64) -> Value {
+    match state {
+        0 => json!("idle"),
+        1 => json!("loading"),
+        2 => json!("running"),
+        3 => json!("waiting"),
+        4 => json!("halted"),
+        5 => json!("unloading"),
+        n => json!(n),
+    }
+}
+
 fn property_key(prop: u32) -> &'static str {
     match prop {
         property::OBJECT_NAME => "name",
@@ -210,6 +231,11 @@ fn property_key(prop: u32) -> &'static str {
         property::MODEL_NAME => "model_name",
         property::FIRMWARE_REVISION => "firmware_revision",
         property::APPLICATION_SOFTWARE_VERSION => "application_software_version",
+        property::FILE_TYPE => "file_type",
+        property::FILE_SIZE => "file_size",
+        property::MODIFICATION_DATE => "modification_date",
+        property::INSTANCE_OF => "instance_of",
+        property::PROGRAM_STATE => "program_state",
         _ => "other",
     }
 }
@@ -610,6 +636,7 @@ fn read_device(ctx: &Ctx<'_>, bus: &mut Bus, device_mac: u8, instance: u32, max_
                 r.error_answers += 1;
             }
             let first = outcome.as_ref().ok().and_then(|v| v.first().cloned());
+            let all = outcome.as_ref().ok().filter(|v| v.len() > 1).map(|v| Value::Array(v.iter().map(value_json).collect()));
             let err = || json!({"error": outcome.as_ref().err()});
             match ask {
                 Ask::Device(prop) => {
@@ -640,6 +667,13 @@ fn read_device(ctx: &Ctx<'_>, bus: &mut Bus, device_mac: u8, instance: u32, max_
                         if o.object_type <= object_type::ANALOG_VALUE {
                             work.push_back((Ask::Prop(o, property::UNITS), 0));
                         }
+                        // Files and programs: what is loaded, for example a controller's DDC file name.
+                        let extra: &[u32] = match o.object_type {
+                            object_type::FILE => &[property::DESCRIPTION, property::FILE_TYPE, property::FILE_SIZE, property::MODIFICATION_DATE],
+                            object_type::PROGRAM => &[property::DESCRIPTION, property::INSTANCE_OF, property::PROGRAM_STATE],
+                            _ => &[],
+                        };
+                        work.extend(extra.iter().map(|prop| (Ask::Prop(o, *prop), 0)));
                     }
                 }
                 Ask::Prop(o, prop) => {
@@ -649,7 +683,9 @@ fn read_device(ctx: &Ctx<'_>, bus: &mut Bus, device_mac: u8, instance: u32, max_
                             (Some(craft_anything_bacnet::Value::Enumerated(b)), property::PRESENT_VALUE) if (3..=5).contains(&o.object_type) => {
                                 json!(if *b == 0 { "inactive" } else { "active" })
                             }
-                            (Some(v), _) => value_json(v),
+                            (Some(craft_anything_bacnet::Value::Enumerated(st)), property::PROGRAM_STATE) => json!(program_state_name(*st)),
+                            (_, property::MODIFICATION_DATE) if date_time_text(outcome.as_ref().ok()).is_some() => json!(date_time_text(outcome.as_ref().ok())),
+                            (Some(v), _) => all.clone().unwrap_or_else(|| value_json(v)),
                             (None, _) => err(),
                         };
                         m.insert(property_key(prop).into(), v);
@@ -940,6 +976,14 @@ fn packets_mstp_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
 mod tests {
     use crate::{CallOptions, Caller, Engine};
     use serde_json::json;
+
+    #[test]
+    fn file_dates_read_as_text() {
+        use craft_anything_bacnet::Value as V;
+        let v = vec![V::Date([124, 12, 19, 4]), V::Time([14, 3, 0, 0])];
+        assert_eq!(super::date_time_text(Some(&v)).as_deref(), Some("2024-12-19 14:03:00"));
+        assert_eq!(super::date_time_text(Some(&vec![V::Real(1.0)])), None);
+    }
 
     #[test]
     fn scan_picks_a_free_address_next_to_a_master() {
