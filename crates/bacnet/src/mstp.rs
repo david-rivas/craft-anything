@@ -337,36 +337,45 @@ impl WhoIsStation {
 /// device 250 ms to start its reply; the extra covers a USB adapter's delay.
 pub const REPLY_TIMEOUT_MS: u64 = 300;
 
-/// A short-lived master that sends confirmed requests to one device, one per token.
+/// A request a [`Client`] sends when it holds the token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// A confirmed request to one station; the client keeps the token until it is answered.
+    Confirmed { invoke_id: u8, destination: u8, npdu: Vec<u8> },
+    /// An unconfirmed broadcast (such as Who-Is); the token is passed straight after it.
+    Broadcast { npdu: Vec<u8> },
+}
+
+/// A short-lived master that sends queued requests, one per token.
 ///
-/// The caller queues NPDUs with [`Client::queue`]. On each token the client sends the next one as
-/// a data-expecting-reply frame, keeps the token until the device answers, says it will answer
-/// later, or [`REPLY_TIMEOUT_MS`] passes, then passes the token on. Answers addressed to us,
-/// including ones the device postponed, are collected for [`Client::take_replies`].
+/// On each token the client sends the next request. After a confirmed request it keeps the token
+/// until the device answers, says it will answer later, or [`REPLY_TIMEOUT_MS`] passes, then
+/// passes the token on. Answers addressed to us, including postponed ones, are collected for
+/// [`Client::take_replies`].
 #[derive(Debug, Clone)]
 pub struct Client {
     pub ring: Ring,
-    target: u8,
-    queue: std::collections::VecDeque<(u8, Vec<u8>)>,
-    /// The request sent while we hold the token: its invoke id, the token's sender and the deadline.
-    waiting: Option<(u8, u8, u64)>,
-    replies: Vec<Vec<u8>>,
+    queue: std::collections::VecDeque<Request>,
+    /// The confirmed request sent while we hold the token: invoke id, its destination, the
+    /// token's sender and the deadline.
+    waiting: Option<(u8, u8, u8, u64)>,
+    replies: Vec<(u8, Vec<u8>)>,
     timed_out: Vec<u8>,
     pub requests_sent: u64,
+    pub broadcasts_sent: u64,
     pub postponed: u64,
 }
 
 impl Client {
-    pub fn new(mac: u8, target: u8) -> Option<Self> {
-        (target != mac).then_some(())?;
+    pub fn new(mac: u8) -> Option<Self> {
         Some(Self {
             ring: Ring::new(mac)?,
-            target,
             queue: Default::default(),
             waiting: None,
             replies: Vec::new(),
             timed_out: Vec::new(),
             requests_sent: 0,
+            broadcasts_sent: 0,
             postponed: 0,
         })
     }
@@ -375,30 +384,36 @@ impl Client {
         self.ring.arm();
     }
 
-    /// Adds a confirmed-request NPDU carrying `invoke_id`, to send on a later token.
-    pub fn queue(&mut self, invoke_id: u8, npdu: Vec<u8>) {
-        if npdu.len() <= MAX_DATA {
-            self.queue.push_back((invoke_id, npdu));
+    /// Adds a request to send on a later token. Requests too long for a frame, or to our own or
+    /// the broadcast address, are dropped and `false` is returned.
+    pub fn queue(&mut self, request: Request) -> bool {
+        let ok = match &request {
+            Request::Confirmed { destination, npdu, .. } => *destination != self.ring.mac && *destination != 0xFF && npdu.len() <= MAX_DATA,
+            Request::Broadcast { npdu } => npdu.len() <= MAX_DATA,
+        };
+        if ok {
+            self.queue.push_back(request);
         }
+        ok
     }
 
-    /// Requests not yet answered or timed out.
+    /// Requests not yet sent, plus one waiting for its answer.
     pub fn pending(&self) -> usize {
         self.queue.len() + usize::from(self.waiting.is_some())
     }
 
-    /// NPDUs the device sent us since the last call.
-    pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
+    /// NPDUs addressed to us since the last call, with the address of the station that sent each.
+    pub fn take_replies(&mut self) -> Vec<(u8, Vec<u8>)> {
         std::mem::take(&mut self.replies)
     }
 
-    /// Invoke ids of requests that got no answer in time, since the last call.
+    /// Invoke ids of confirmed requests that got no answer in time, since the last call.
     pub fn take_timed_out(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.timed_out)
     }
 
-    fn pass_token(&mut self) -> Vec<u8> {
-        let from = self.waiting.take().map(|(_, from, _)| from).unwrap_or(self.target);
+    fn pass_token(&mut self, from: u8) -> Vec<u8> {
+        self.waiting = None;
         self.ring.frame(FrameType::Token, self.ring.next_station(from), Vec::new())
     }
 
@@ -412,26 +427,38 @@ impl Client {
             FrameType::Token => {
                 self.ring.tokens += 1;
                 // A token while waiting means the ring moved on without us; start afresh.
-                if let Some((id, _, _)) = self.waiting.take() {
+                if let Some((id, ..)) = self.waiting.take() {
                     self.timed_out.push(id);
                 }
                 match self.queue.pop_front() {
-                    Some((id, npdu)) => {
+                    Some(Request::Confirmed { invoke_id, destination, npdu }) => {
                         self.requests_sent += 1;
-                        self.waiting = Some((id, f.source, now_ms + REPLY_TIMEOUT_MS));
-                        self.ring.frame(FrameType::DataExpectingReply, self.target, npdu)
+                        self.waiting = Some((invoke_id, destination, f.source, now_ms + REPLY_TIMEOUT_MS));
+                        self.ring.frame(FrameType::DataExpectingReply, destination, npdu)
                     }
-                    None => self.ring.frame(FrameType::Token, self.ring.next_station(f.source), Vec::new()),
+                    Some(Request::Broadcast { npdu }) => {
+                        self.broadcasts_sent += 1;
+                        let mut out = self.ring.frame(FrameType::DataNotExpectingReply, 0xFF, npdu);
+                        out.extend(self.pass_token(f.source));
+                        out
+                    }
+                    None => self.pass_token(f.source),
                 }
             }
-            FrameType::DataNotExpectingReply if f.source == self.target => {
-                self.replies.push(f.data.clone());
-                if self.waiting.is_some() { self.pass_token() } else { Vec::new() }
+            FrameType::DataNotExpectingReply => {
+                self.replies.push((f.source, f.data.clone()));
+                match self.waiting {
+                    Some((_, dest, from, _)) if dest == f.source => self.pass_token(from),
+                    _ => Vec::new(),
+                }
             }
-            FrameType::ReplyPostponed if f.source == self.target && self.waiting.is_some() => {
-                self.postponed += 1;
-                self.pass_token()
-            }
+            FrameType::ReplyPostponed => match self.waiting {
+                Some((_, dest, from, _)) if dest == f.source => {
+                    self.postponed += 1;
+                    self.pass_token(from)
+                }
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }
@@ -439,9 +466,9 @@ impl Client {
     /// Call often: passes the token on when the device has not answered in time.
     pub fn on_tick(&mut self, now_ms: u64) -> Vec<u8> {
         match self.waiting {
-            Some((id, _, deadline)) if now_ms >= deadline => {
+            Some((id, _, from, deadline)) if now_ms >= deadline => {
                 self.timed_out.push(id);
-                self.pass_token()
+                self.pass_token(from)
             }
             _ => Vec::new(),
         }
@@ -548,17 +575,17 @@ mod tests {
 
     #[test]
     fn client_sends_one_request_per_token_and_passes_the_token_after_the_answer() {
-        let mut c = Client::new(2, 3).unwrap();
+        let mut c = Client::new(2).unwrap();
         c.arm();
-        c.queue(1, vec![0xAA]);
-        c.queue(2, vec![0xBB]);
+        c.queue(Request::Confirmed { invoke_id: 1, destination: 3, npdu: vec![0xAA] });
+        c.queue(Request::Confirmed { invoke_id: 2, destination: 3, npdu: vec![0xBB] });
         let sent = decode_all(&c.on_frame(&token(3, 2), 0));
         assert_eq!(sent, vec![Frame { frame_type: FrameType::DataExpectingReply, destination: 3, source: 2, data: vec![0xAA] }]);
         // Holding the token while the device answers: nothing more goes out until it does.
         assert!(c.on_tick(100).is_empty());
         let answer = Frame { frame_type: FrameType::DataNotExpectingReply, destination: 2, source: 3, data: vec![0x01] };
         assert_eq!(decode_all(&c.on_frame(&answer, 120)), vec![token(2, 3)]);
-        assert_eq!(c.take_replies(), vec![vec![0x01]]);
+        assert_eq!(c.take_replies(), vec![(3, vec![0x01])]);
         // The next request waits for the next token; with no answer the token moves on in time.
         decode_all(&c.on_frame(&token(3, 2), 200));
         assert!(c.on_tick(200 + REPLY_TIMEOUT_MS - 1).is_empty());
@@ -569,15 +596,20 @@ mod tests {
 
     #[test]
     fn client_accepts_a_postponed_answer_later() {
-        let mut c = Client::new(2, 3).unwrap();
+        let mut c = Client::new(2).unwrap();
         c.arm();
-        c.queue(7, vec![0xAA]);
+        assert!(!c.queue(Request::Confirmed { invoke_id: 1, destination: 2, npdu: vec![0xAA] }));
+        c.queue(Request::Confirmed { invoke_id: 7, destination: 3, npdu: vec![0xAA] });
         c.on_frame(&token(3, 2), 0);
         let later = Frame { frame_type: FrameType::ReplyPostponed, destination: 2, source: 3, data: vec![] };
         assert_eq!(decode_all(&c.on_frame(&later, 10)), vec![token(2, 3)]);
         // The answer comes when the device holds the token; we must not pass a token we lack.
         let answer = Frame { frame_type: FrameType::DataNotExpectingReply, destination: 2, source: 3, data: vec![0x02] };
         assert!(c.on_frame(&answer, 60).is_empty());
-        assert_eq!(c.take_replies(), vec![vec![0x02]]);
+        assert_eq!(c.take_replies(), vec![(3, vec![0x02])]);
+        // A broadcast goes out with the token pass right behind it.
+        c.queue(Request::Broadcast { npdu: vec![0xCC] });
+        let sent = decode_all(&c.on_frame(&token(3, 2), 100));
+        assert_eq!(sent, vec![Frame { frame_type: FrameType::DataNotExpectingReply, destination: 0xFF, source: 2, data: vec![0xCC] }, token(2, 3)]);
     }
 }
