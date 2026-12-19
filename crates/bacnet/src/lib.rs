@@ -30,6 +30,7 @@ const PDU_ABORT: u8 = 0x7;
 const SERVICE_I_AM: u8 = 0x00;
 const SERVICE_WHO_IS: u8 = 0x08;
 const SERVICE_READ_PROPERTY: u8 = 0x0C;
+const SERVICE_ATOMIC_READ_FILE: u8 = 0x06;
 
 /// Common object types (ASHRAE 135 clause 21, BACnetObjectType).
 pub mod object_type {
@@ -169,6 +170,13 @@ pub struct IAm {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Message {
     IAm(IAm),
+    /// A stream-access AtomicReadFile answer: `data` starts at `start` in the file.
+    AtomicReadFileAck {
+        invoke_id: u8,
+        end_of_file: bool,
+        start: i64,
+        data: Vec<u8>,
+    },
     ReadPropertyAck {
         invoke_id: u8,
         object: ObjectId,
@@ -261,6 +269,59 @@ pub fn read_property_npdu(invoke_id: u8, object: ObjectId, property: u32, array_
     let mut npdu = vec![NPDU_VERSION, NPDU_EXPECTING_REPLY];
     npdu.extend(read_property_apdu(0x03, invoke_id, object, property, array_index));
     npdu
+}
+
+/// A stream-access AtomicReadFile NPDU for an MS/TP data frame: `count` octets of `file` from
+/// `start`. Answers of up to 480 octets are accepted, unsegmented, so keep `count` near 400.
+pub fn atomic_read_file_npdu(invoke_id: u8, file: ObjectId, start: u32, count: u32) -> Vec<u8> {
+    let mut npdu = vec![NPDU_VERSION, NPDU_EXPECTING_REPLY, PDU_CONFIRMED << 4, 0x03, invoke_id, SERVICE_ATOMIC_READ_FILE, 0xC4];
+    npdu.extend_from_slice(&file.to_u32().to_be_bytes());
+    npdu.push(0x0E);
+    // fileStartPosition is a signed INTEGER: a leading zero octet keeps a high bit from reading
+    // as negative.
+    let at = npdu.len();
+    npdu.push(0);
+    let mut len = push_unsigned_bytes(&mut npdu, start);
+    if npdu.get(at + 1).is_some_and(|b| b & 0x80 != 0) {
+        npdu.insert(at + 1, 0);
+        len += 1;
+    }
+    if let Some(b) = npdu.get_mut(at) {
+        *b = 0x30 | len as u8;
+    }
+    let at = npdu.len();
+    npdu.push(0);
+    let len = push_unsigned_bytes(&mut npdu, count);
+    if let Some(b) = npdu.get_mut(at) {
+        *b = 0x20 | len as u8;
+    }
+    npdu.push(0x0F);
+    npdu
+}
+
+fn atomic_read_file_ack(r: &mut Reader<'_>, invoke_id: u8) -> Result<Message, Error> {
+    let end_of_file = match expect_application(r)? {
+        Value::Boolean(b) => b,
+        _ => return Err(Error::Malformed("end of file flag")),
+    };
+    let tag = r.tag()?;
+    if tag.kind != TagKind::Opening || tag.number != 0 {
+        return Err(Error::Unsupported("record-access file answer"));
+    }
+    let start = match expect_application(r)? {
+        Value::Signed(v) => v,
+        Value::Unsigned(v) => i64::try_from(v).map_err(|_| Error::Malformed("file position"))?,
+        _ => return Err(Error::Malformed("file position")),
+    };
+    let data = match expect_application(r)? {
+        Value::OctetString(d) => d,
+        _ => return Err(Error::Malformed("file data")),
+    };
+    let tag = r.tag()?;
+    if tag.kind != TagKind::Closing || tag.number != 0 {
+        return Err(Error::Malformed("file answer end"));
+    }
+    Ok(Message::AtomicReadFileAck { invoke_id, end_of_file, start, data })
 }
 
 /// `max_apdu` is the clause 20.1.2.5 code for the largest answer we accept (3 = 480, 5 = 1476).
@@ -522,6 +583,7 @@ fn decode_npdu_from(r: &mut Reader<'_>) -> Result<Message, Error> {
             let invoke_id = r.byte()?;
             match r.byte()? {
                 SERVICE_READ_PROPERTY => read_property_ack(r, invoke_id),
+                SERVICE_ATOMIC_READ_FILE => atomic_read_file_ack(r, invoke_id),
                 _ => Ok(Message::Other { pdu_type: PDU_COMPLEX_ACK }),
             }
         }
@@ -598,5 +660,16 @@ mod tests {
         assert!(decode(&vec![0x81; MAX_FRAME + 1]).is_err());
         let ext = with_header(BVLC_UNICAST, &[0x01, 0x00, 0x30, 0x07, 0x0C, 0x0C, 0, 0, 0, 3, 0x19, 0x55, 0x3E, 0x75, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(decode(&ext).is_err());
+    }
+
+    #[test]
+    fn atomic_read_file_round_trip() {
+        let file = ObjectId::new(object_type::FILE, 254).unwrap();
+        let req = atomic_read_file_npdu(9, file, 200, 400);
+        // Start 200 has its high bit set, so it is sent as a positive two-octet INTEGER.
+        assert!(req.windows(3).any(|w| w == [0x32, 0x00, 0xC8]));
+        // Answer: not end of file, start 200, three octets.
+        let ack = [0x01, 0x00, 0x30, 0x09, 0x06, 0x10, 0x0E, 0x32, 0x00, 0xC8, 0x63, 0xDE, 0xAD, 0x01, 0x0F];
+        assert_eq!(decode_npdu(&ack), Ok(Message::AtomicReadFileAck { invoke_id: 9, end_of_file: false, start: 200, data: vec![0xDE, 0xAD, 0x01] }));
     }
 }

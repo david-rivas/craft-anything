@@ -79,6 +79,17 @@ pub fn specs() -> Vec<ToolSpec> {
             schema_of::<ScanParams>,
             packets_mstp_scan,
         ),
+        spec(
+            "packets_mstp_files_backup",
+            "Back up a BACnet MS/TP controller's files",
+            "Join a BACnet MS/TP bus at a free address (mac) and copy every file object of one controller (device_mac) with AtomicReadFile (stream access, read only) into out_dir, one .bin per file, with its size and SHA-256. The bytes are saved as they are, not decoded: a vendor's program file stays in the vendor's format. Listens 3 seconds first and sends nothing if mac is in use. Writes nothing to the controller.",
+            "Save a copy of the files a building controller keeps, such as its program file.",
+            Toolset::Formats,
+            Effects::MUTATES_SESSION.union(Effects::ACCESSES_NETWORK).union(Effects::WRITES_FILESYSTEM),
+            Requires::Nothing,
+            schema_of::<BackupParams>,
+            packets_mstp_files_backup,
+        ),
     ]
 }
 
@@ -560,6 +571,40 @@ impl Bus {
         Ok(())
     }
 
+    /// Sends one confirmed request to `dest` and waits for its answer, retrying once. `make`
+    /// builds the NPDU for an invoke id. `None` when no answer came.
+    fn request(&mut self, ctx: &Ctx<'_>, dest: u8, make: &dyn Fn(u8) -> Vec<u8>, deadline: Instant, next_id: &mut u8) -> Result<Option<Message>, ToolError> {
+        for _ in 0..2 {
+            *next_id = next_id.wrapping_add(1);
+            let id = *next_id;
+            self.client.queue(Request::Confirmed { invoke_id: id, destination: dest, npdu: make(id) });
+            while self.usable(deadline) {
+                self.pump(ctx)?;
+                for (source, npdu) in self.client.take_replies() {
+                    let Ok(m) = decode_npdu(&npdu) else { continue };
+                    let mid = match &m {
+                        Message::ReadPropertyAck { invoke_id, .. }
+                        | Message::AtomicReadFileAck { invoke_id, .. }
+                        | Message::Error { invoke_id, .. }
+                        | Message::Reject { invoke_id, .. }
+                        | Message::Abort { invoke_id, .. } => *invoke_id,
+                        _ => continue,
+                    };
+                    if source == dest && mid == id {
+                        return Ok(Some(m));
+                    }
+                }
+                if self.client.take_timed_out().contains(&id) {
+                    break;
+                }
+            }
+            if !self.usable(deadline) {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
     fn usable(&self, deadline: Instant) -> bool {
         Instant::now() < deadline && self.tally.bytes < MAX_BYTES && !self.client.ring.conflict
     }
@@ -972,10 +1017,237 @@ fn packets_mstp_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     Ok(ToolOutput::evidence(e))
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupParams {
+    /// Serial port, for example COM3 or /dev/ttyUSB0.
+    pub port: String,
+    /// Bus speed: 9600, 19200, 38400, 57600, 76800 or 115200.
+    pub baud: u32,
+    /// Our MS/TP address, 0 to 127. Must be free on the bus.
+    pub mac: u8,
+    /// The controller's MS/TP address.
+    pub device_mac: u8,
+    /// The controller's device instance; the wildcard 4194303 when omitted.
+    #[serde(default)]
+    pub device_instance: Option<u32>,
+    /// Absolute folder to save the files in; created when missing.
+    pub out_dir: String,
+    /// Largest file to copy, in bytes (default 4 MiB, at most 16 MiB).
+    #[serde(default = "default_backup_max")]
+    pub max_file_bytes: u32,
+    /// Longest time on the bus, 10 to 900 seconds (default 600). It stops sooner when done.
+    #[serde(default = "default_backup_seconds")]
+    pub seconds: u32,
+}
+
+fn default_backup_max() -> u32 {
+    4 << 20
+}
+
+fn default_backup_seconds() -> u32 {
+    600
+}
+
+/// Octets asked for per AtomicReadFile; the answer must fit a 480-octet APDU.
+const FILE_CHUNK: u32 = 400;
+
+fn safe_name(s: &str) -> String {
+    let t: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    t.chars().take(48).collect()
+}
+
+fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: BackupParams = parse_params(params)?;
+    check_baud(p.baud)?;
+    if !(10..=900).contains(&p.seconds) {
+        return Err(ToolError::invalid("seconds must be 10 to 900"));
+    }
+    if p.max_file_bytes == 0 || p.max_file_bytes > (16 << 20) {
+        return Err(ToolError::invalid("max_file_bytes must be 1 to 16777216"));
+    }
+    if p.mac > MAX_MASTER || p.device_mac == p.mac || p.device_mac == 0xFF {
+        return Err(ToolError::invalid(format!("mac must be 0 to {MAX_MASTER}, and device_mac another station's address")));
+    }
+    let out = std::path::PathBuf::from(&p.out_dir);
+    if !out.is_absolute() {
+        return Err(ToolError::invalid(format!("{:?} is not an absolute folder", p.out_dir)));
+    }
+    let instance = p.device_instance.unwrap_or(WILDCARD_DEVICE);
+    let device = ObjectId::new(object_type::DEVICE, instance).ok_or_else(|| ToolError::invalid("device_instance must be 0 to 4194303"))?;
+    std::fs::create_dir_all(&out).map_err(|e| ToolError::io(&p.out_dir, e))?;
+
+    let mut bus = Bus::open(&p.port, p.baud, p.mac)?;
+    let deadline = bus.start + Duration::from_secs(u64::from(p.seconds));
+    ctx.report(None, format!("Listening on {} for 3 s before joining at address {}", p.port, p.mac));
+    bus.join(ctx, 3)?;
+    let mut id = 0u8;
+    let first = |m: Option<Message>| match m {
+        Some(Message::ReadPropertyAck { values, .. }) => values.into_iter().next(),
+        _ => None,
+    };
+
+    // The file objects, from the object list.
+    let mut lims = Vec::new();
+    let count = match first(bus.request(
+        ctx,
+        p.device_mac,
+        &|i| craft_anything_bacnet::read_property_npdu(i, device, property::OBJECT_LIST, Some(0)),
+        deadline,
+        &mut id,
+    )?) {
+        Some(craft_anything_bacnet::Value::Unsigned(n)) => n,
+        _ => 0,
+    };
+    let mut files = Vec::new();
+    for i in 1..=count.min(2000) as u32 {
+        if !bus.usable(deadline) {
+            break;
+        }
+        if let Some(craft_anything_bacnet::Value::ObjectId(o)) = first(bus.request(
+            ctx,
+            p.device_mac,
+            &|n| craft_anything_bacnet::read_property_npdu(n, device, property::OBJECT_LIST, Some(i)),
+            deadline,
+            &mut id,
+        )?) && o.object_type == object_type::FILE
+        {
+            files.push(o);
+        }
+    }
+    ctx.report(None, format!("Found {} file object(s) in {count} object(s)", files.len()));
+
+    let mut saved = Vec::new();
+    for f in &files {
+        if !bus.usable(deadline) {
+            break;
+        }
+        let name = match first(bus.request(
+            ctx,
+            p.device_mac,
+            &|n| craft_anything_bacnet::read_property_npdu(n, *f, property::OBJECT_NAME, None),
+            deadline,
+            &mut id,
+        )?) {
+            Some(craft_anything_bacnet::Value::CharacterString(s)) => s,
+            _ => format!("file{}", f.instance),
+        };
+        let size =
+            match first(bus.request(ctx, p.device_mac, &|n| craft_anything_bacnet::read_property_npdu(n, *f, property::FILE_SIZE, None), deadline, &mut id)?) {
+                Some(craft_anything_bacnet::Value::Unsigned(n)) => Some(n),
+                _ => None,
+            };
+        ctx.report(None, format!("Copying {name} ({} bytes)", size.map(|s| s.to_string()).unwrap_or_else(|| "size unknown".into())));
+        let mut data: Vec<u8> = Vec::new();
+        let mut problem: Option<String> = None;
+        let mut complete = false;
+        while bus.usable(deadline) {
+            if data.len() >= p.max_file_bytes as usize {
+                problem = Some(format!("stopped at the {} byte limit", p.max_file_bytes));
+                break;
+            }
+            let start = data.len() as u32;
+            match bus.request(ctx, p.device_mac, &|n| craft_anything_bacnet::atomic_read_file_npdu(n, *f, start, FILE_CHUNK), deadline, &mut id)? {
+                Some(Message::AtomicReadFileAck { end_of_file, start: at, data: chunk, .. }) => {
+                    if at != i64::from(start) {
+                        problem = Some(format!("asked for offset {start}, got {at}"));
+                        break;
+                    }
+                    data.extend_from_slice(&chunk);
+                    if end_of_file || chunk.is_empty() {
+                        complete = end_of_file;
+                        if !end_of_file {
+                            problem = Some("the device sent no more data without saying the file ended".into());
+                        }
+                        break;
+                    }
+                }
+                Some(Message::Error { class, code, .. }) => {
+                    problem = Some(format!("the device refused: error class {class} code {code}"));
+                    break;
+                }
+                Some(Message::Reject { reason, .. }) => {
+                    problem = Some(format!("the device rejected the request (reason {reason}); it may support only record access"));
+                    break;
+                }
+                Some(Message::Abort { reason, .. }) => {
+                    problem = Some(format!("the device aborted the request (reason {reason})"));
+                    break;
+                }
+                _ => {
+                    problem = Some("no answer".into());
+                    break;
+                }
+            }
+        }
+        if !complete && problem.is_none() {
+            problem = Some("time ran out".into());
+        }
+        let file_name = format!("device{instance}-file{}-{}.bin", f.instance, safe_name(&name));
+        let path = out.join(&file_name);
+        if !data.is_empty() {
+            std::fs::write(&path, &data).map_err(|e| ToolError::io(path.display(), e))?;
+        }
+        if let Some(pr) = &problem {
+            lims.push(Limitation::new("file_incomplete", format!("{name}: {pr}; {} byte(s) saved.", data.len())));
+        }
+        saved.push(json!({
+            "file_instance": f.instance,
+            "name": name,
+            "reported_size": size,
+            "bytes_saved": data.len(),
+            "complete": complete,
+            "size_matches": size.map(|s| s == data.len() as u64),
+            "sha256": (!data.is_empty()).then(|| craft_anything_evidence::sha256_hex(&data)),
+            "path": (!data.is_empty()).then(|| path.display().to_string()),
+            "problem": problem,
+        }));
+    }
+
+    let errors = bus.rx.errors;
+    bus.tally.wiring_limits(errors, &mut lims);
+    lims.push(Limitation::new(
+        "raw_bytes",
+        "Files are saved exactly as the controller sent them. A vendor's program file stays in its own format: open it with the vendor's tools.",
+    ));
+    let summary = match ring_limits(&bus, p.mac, &mut lims) {
+        Some(s) => s,
+        None if count == 0 => {
+            lims.push(Limitation::new("no_object_list", "The controller did not give its object list, so no files were found."));
+            format!("Device {instance} at address {} did not give its object list; nothing was copied.", p.device_mac)
+        }
+        None => {
+            let ok = saved.iter().filter(|s| s["complete"] == true).count();
+            format!("Found {} file(s) on device {instance}; copied {ok} completely into {}.", files.len(), out.display())
+        }
+    };
+    let e = builder(ctx, "packets_mstp_files_backup", port_subject(&p.port), params_json(&p))
+        .result(json!({
+            "port": p.port, "baud": p.baud, "mac": p.mac, "device_mac": p.device_mac, "device_instance": instance,
+            "out_dir": out.display().to_string(), "object_count": count, "files": saved,
+            "requests_sent": bus.client.requests_sent, "address_in_use": bus.client.ring.conflict, "bus_errors": errors,
+        }))
+        .summary(summary)
+        .confidence(Confidence::Observed)
+        .authority(Authority::OurRun)
+        .limitations(lims)
+        .coverage(Coverage::complete(bus.tally.frames))
+        .build()?;
+    Ok(ToolOutput::evidence(e))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{CallOptions, Caller, Engine};
     use serde_json::json;
+
+    #[test]
+    fn backup_refuses_a_relative_folder() {
+        let e = Engine::new(crate::testing::session());
+        let bad = json!({"port": "COM99", "baud": 76800, "mac": 2, "device_mac": 3, "out_dir": "backups"});
+        let err = e.call("packets_mstp_files_backup", bad, CallOptions::new(Caller::Mcp)).err();
+        assert!(err.is_some_and(|e| !e.to_string().contains("COM99")));
+    }
 
     #[test]
     fn file_dates_read_as_text() {
