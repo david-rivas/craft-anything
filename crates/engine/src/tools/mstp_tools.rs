@@ -59,6 +59,17 @@ pub fn specs() -> Vec<ToolSpec> {
             packets_mstp_who_is,
         ),
         spec(
+            "packets_mstp_probe",
+            "Probe a silent RS-485 port for BACnet MS/TP stations",
+            "For a wire where nothing talks until a computer speaks first, such as a controller's local service port: listen 2 seconds and stop without sending if anything is heard (use packets_mstp_scan then). Otherwise, from address mac, send Poll-For-Master to every master address (0 to 127) and a ReadProperty of the device's name (wildcard device) to every address, waiting briefly for each answer. Reports which addresses answered and how (master poll reply, data answer), the device instance and name when given, and the first raw bytes received, so a wire that speaks something other than MS/TP is visible too. Only reads: it writes no property.",
+            "Find a controller on a service port that stays quiet until asked.",
+            Toolset::Formats,
+            Effects::MUTATES_SESSION.union(Effects::ACCESSES_NETWORK),
+            Requires::Nothing,
+            schema_of::<ProbeParams>,
+            packets_mstp_probe,
+        ),
+        spec(
             "packets_mstp_points_read",
             "Read a BACnet MS/TP controller's points",
             "Join a BACnet MS/TP bus as a master at a free address (mac) through a serial port and read one controller (device_mac) with ReadProperty, one request per token: the device's name, vendor, model and software versions, its object list, and for each object (up to max_objects) its name, present value and, for analog objects, units. Listens 3 seconds first and sends nothing if mac is in use. Only reads: it writes no property. A request with no answer is retried once.",
@@ -123,6 +134,30 @@ pub struct ListenParams {
 
 fn default_seconds() -> u32 {
     10
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeParams {
+    /// Serial port, for example COM3 or /dev/ttyUSB0.
+    pub port: String,
+    /// Wire speed: 9600, 19200, 38400, 57600, 76800 or 115200 (default 115200).
+    #[serde(default = "default_probe_baud")]
+    pub baud: u32,
+    /// Our MS/TP address, 0 to 127 (default 0). It is skipped in the sweep.
+    #[serde(default)]
+    pub mac: u8,
+    /// Wait for each answer, 10 to 300 milliseconds (default 60).
+    #[serde(default = "default_probe_wait")]
+    pub wait_ms: u64,
+}
+
+fn default_probe_baud() -> u32 {
+    115200
+}
+
+fn default_probe_wait() -> u64 {
+    60
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -421,6 +456,160 @@ fn packets_mstp_listen(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         .authority(Authority::OurRun)
         .limitations(lims)
         .coverage(Coverage::complete(t.frames))
+        .build()?;
+    Ok(ToolOutput::evidence(e))
+}
+
+/// Raw bytes kept from a probe, for a wire that speaks something other than MS/TP.
+const PROBE_RAW: usize = 256;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct ProbeLink<'a> {
+    port: &'a craft_anything_platform::serial::Port,
+    name: &'a str,
+    rx: Receiver,
+    raw: Vec<u8>,
+    bytes: usize,
+}
+
+impl ProbeLink<'_> {
+    /// Reads for `ms` milliseconds and returns the frames that arrived.
+    fn read_for(&mut self, ms: u64) -> Result<Vec<Frame>, ToolError> {
+        let until = Instant::now() + Duration::from_millis(ms);
+        let mut buf = [0u8; 512];
+        let mut out = Vec::new();
+        while Instant::now() < until {
+            let n = self.port.read(&mut buf).map_err(|e| ToolError::io(self.name, e))?;
+            let got = buf.get(..n).unwrap_or(&[]);
+            self.bytes += n;
+            let room = PROBE_RAW.saturating_sub(self.raw.len());
+            self.raw.extend(got.iter().take(room));
+            out.extend(self.rx.push(got));
+        }
+        Ok(out)
+    }
+
+    fn send(&mut self, frame_type: FrameType, destination: u8, source: u8, data: Vec<u8>) -> Result<(), ToolError> {
+        let bytes =
+            craft_anything_bacnet::mstp::encode(&Frame { frame_type, destination, source, data }).ok_or_else(|| ToolError::invalid("frame too long"))?;
+        self.port.write_all(&bytes).map_err(|e| ToolError::io(self.name, e))
+    }
+}
+
+fn packets_mstp_probe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ProbeParams = parse_params(params)?;
+    check_baud(p.baud)?;
+    if p.mac > MAX_MASTER {
+        return Err(ToolError::invalid(format!("mac must be 0 to {MAX_MASTER}")));
+    }
+    if !(10..=300).contains(&p.wait_ms) {
+        return Err(ToolError::invalid("wait_ms must be 10 to 300"));
+    }
+    let port = craft_anything_platform::serial::Port::open(&p.port, p.baud, Duration::from_millis(5)).map_err(|e| open_error(&p.port, e))?;
+    let mut link = ProbeLink { port: &port, name: &p.port, rx: Receiver::new(), raw: Vec::new(), bytes: 0 };
+    ctx.report(None, format!("Listening on {} for 2 s before probing", p.port));
+    let heard = link.read_for(2000)?;
+    let mut lims = Vec::new();
+    let mut answers: BTreeMap<u8, Value> = BTreeMap::new();
+    let mut trace: Vec<Value> = Vec::new();
+    let quiet = heard.is_empty() && link.bytes == 0;
+    if quiet {
+        ctx.report(None, "Sending Poll-For-Master to every master address".to_string());
+        for addr in 0..=MAX_MASTER {
+            ctx.cancel.check()?;
+            if addr == p.mac {
+                continue;
+            }
+            link.send(FrameType::PollForMaster, addr, p.mac, Vec::new())?;
+            for f in link.read_for(p.wait_ms)? {
+                if trace.len() < 40 {
+                    trace.push(json!({"type": f.frame_type, "destination": f.destination, "source": f.source, "data_bytes": f.data.len()}));
+                }
+                if f.frame_type == FrameType::ReplyToPollForMaster && f.destination == p.mac {
+                    answers.entry(f.source).or_insert_with(|| json!({"mstp_address": f.source}))["master"] = json!(true);
+                }
+            }
+        }
+        ctx.report(None, "Asking every address for its device name".to_string());
+        let wildcard = ObjectId { object_type: object_type::DEVICE, instance: WILDCARD_DEVICE };
+        for addr in 0..=u8::MAX {
+            ctx.cancel.check()?;
+            if addr == p.mac || addr == 0xFF {
+                continue;
+            }
+            let npdu = craft_anything_bacnet::read_property_npdu(addr, wildcard, property::OBJECT_NAME, None);
+            link.send(FrameType::DataExpectingReply, addr, p.mac, npdu)?;
+            for f in link.read_for(p.wait_ms)? {
+                if trace.len() < 40 {
+                    trace.push(json!({"type": f.frame_type, "destination": f.destination, "source": f.source, "data_bytes": f.data.len()}));
+                }
+                if f.destination != p.mac {
+                    continue;
+                }
+                let entry = answers.entry(f.source).or_insert_with(|| json!({"mstp_address": f.source}));
+                match f.frame_type {
+                    FrameType::ReplyPostponed => entry["postponed"] = json!(true),
+                    t if t.carries_npdu() => match decode_npdu(&f.data) {
+                        Ok(Message::ReadPropertyAck { object, values, .. }) => {
+                            entry["device_instance"] = json!(object.instance);
+                            entry["name"] = values.first().map(value_json).unwrap_or(Value::Null);
+                        }
+                        Ok(Message::Error { class, code, .. }) => entry["error"] = json!(format!("error class {class} code {code}")),
+                        Ok(Message::Reject { reason, .. }) => entry["reject"] = json!(reason),
+                        Ok(Message::Abort { reason, .. }) => entry["abort"] = json!(reason),
+                        Ok(_) => entry["answered"] = json!(true),
+                        Err(e) => entry["undecoded"] = json!(e.to_string()),
+                    },
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        lims.push(Limitation::new(
+            "not_silent",
+            format!(
+                "{} byte(s) and {} frame(s) arrived before probing, so nothing was sent. A talking MS/TP bus is read with packets_mstp_scan.",
+                link.bytes,
+                heard.len()
+            ),
+        ));
+    }
+    let errors = link.rx.errors;
+    if quiet && answers.is_empty() {
+        lims.push(Limitation::new(
+            "no_answer",
+            if link.bytes > 0 {
+                "Bytes came back but no MS/TP answer: the wire may use another protocol or speed (see raw_hex), or A and B are swapped."
+            } else {
+                "Nothing answered at this speed. Check wiring (A/B and ground), that the adapter is in RS-485 2-wire mode with echo off, and try another baud."
+            },
+        ));
+    }
+    let summary = if quiet {
+        format!("Probed addresses 0 to 254 at {} baud from address {}: {} station(s) answered; {} byte(s) received.", p.baud, p.mac, answers.len(), link.bytes)
+    } else {
+        "The wire was already talking, so nothing was sent.".to_string()
+    };
+    let e = builder(ctx, "packets_mstp_probe", port_subject(&p.port), params_json(&p))
+        .result(json!({
+            "port": p.port,
+            "baud": p.baud,
+            "mac": p.mac,
+            "probed": quiet,
+            "answers": answers.values().collect::<Vec<_>>(),
+            "bytes": link.bytes,
+            "raw_hex": hex(&link.raw),
+            "errors": {"header_crc": errors.header_crc, "data_crc": errors.data_crc},
+            "first_frames": trace,
+        }))
+        .summary(summary)
+        .confidence(Confidence::Observed)
+        .authority(Authority::OurRun)
+        .limitations(lims)
+        .coverage(Coverage::complete(answers.len() as u64))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
