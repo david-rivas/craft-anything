@@ -1864,6 +1864,21 @@ pub struct IpScanParams {
     /// Longest time for the whole scan, 10 to 900 seconds (default 300).
     #[serde(default = "default_scan_seconds")]
     pub seconds: u32,
+    /// Devices to read through the router at target even if they never answer Who-Is, as
+    /// "network:mac" (for example "2001:2" for MS/TP address 2 on network 2001).
+    #[serde(default)]
+    pub also_read: Vec<String>,
+}
+
+fn parse_route(s: &str) -> Result<craft_anything_bacnet::Route, ToolError> {
+    let bad = || ToolError::invalid(format!("also_read {s:?} must be network:mac, for example 2001:2"));
+    let (net, mac) = s.trim().split_once(':').ok_or_else(bad)?;
+    let network: u16 = net.trim().parse().map_err(|_| bad())?;
+    let mac: u8 = mac.trim().parse().map_err(|_| bad())?;
+    if network == 0 || network == 0xFFFF {
+        return Err(bad());
+    }
+    Ok(craft_anything_bacnet::Route { network, address: vec![mac] })
 }
 
 fn default_bacnet_port() -> u16 {
@@ -2011,6 +2026,10 @@ fn packets_bacnet_ip_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         None => Ipv4Addr::BROADCAST,
     };
     let target = p.target.as_deref().map(|t| parse_ip(t, "target")).transpose()?;
+    let extra_routes = p.also_read.iter().map(|r| parse_route(r)).collect::<Result<Vec<_>, _>>()?;
+    if !extra_routes.is_empty() && target.is_none() {
+        return Err(ToolError::invalid("also_read needs target: the router's IP address"));
+    }
     let local = p.local_ip.as_deref().map(|l| parse_ip(l, "local_ip")).transpose()?.unwrap_or(Ipv4Addr::UNSPECIFIED);
     let deadline = Instant::now() + Duration::from_secs(u64::from(p.seconds));
     let mut lims = Vec::new();
@@ -2108,7 +2127,28 @@ fn packets_bacnet_ip_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         }
         reads.push(j);
     }
-    if found.is_empty() {
+    for rt in &extra_routes {
+        let Some(router) = target else { break };
+        if Instant::now() >= deadline {
+            break;
+        }
+        if found.values().any(|(_, r, _)| r.as_ref() == Some(rt)) {
+            continue;
+        }
+        ctx.report(None, format!("Reading network {} address {} through {router}", rt.network, rt.address.first().copied().unwrap_or(0)));
+        let to = SocketAddr::new(IpAddr::V4(router), p.udp_port);
+        let mut asker = IpAsker { sock: &sock, to, route: Some(rt.clone()), deadline, next_id: 0 };
+        let r = read_device(ctx, &mut asker, WILDCARD_DEVICE, p.max_objects)?;
+        device_limits(&r, p.max_objects, &mut lims);
+        let mut j = r.to_json(0, WILDCARD_DEVICE);
+        if let Some(m) = j.as_object_mut() {
+            m.remove("device_mac");
+            m.insert("ip".into(), json!(to.to_string()));
+            m.insert("routed".into(), json!({"network": rt.network, "address": hex(&rt.address), "asked_without_i_am": true}));
+        }
+        reads.push(j);
+    }
+    if found.is_empty() && reads.is_empty() {
         lims.push(Limitation::new(
             "no_answer",
             "No device answered. Check that this computer has an address on the controllers' network (for example 192.168.10.x), that the firewall allows UDP 47808 in, and try target with a controller's IP.",
