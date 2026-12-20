@@ -71,7 +71,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "packets_mstp_scan",
             "Scan a BACnet MS/TP bus",
-            "Scan a BACnet MS/TP bus through a serial port in one go: find the speed (listening 4 seconds at each MS/TP speed, 38400 and 76800 first, unless baud is given), pick a free master address just above a master that was heard (unless mac is given), join the token ring, broadcast Who-Is, then read every controller that answers as packets_mstp_points_read does (name, vendor, model, versions, and up to max_objects objects with name, present value and units). Sends nothing until it has heard a master; reads only and writes no property.",
+            "Scan a BACnet MS/TP bus through a serial port in one go: find the speed (listening 4 seconds at each MS/TP speed, 38400 and 76800 first, unless baud is given), pick a free master address just above a master that was heard (unless mac is given), join the token ring, broadcast Who-Is to every network, then read every controller that answers as packets_mstp_points_read does (name, vendor, model, versions, and up to max_objects objects with name, present value and units). Sends nothing until it has heard a master; reads only and writes no property.",
             "Find every building controller on an RS-485 wire and list its points, without knowing its settings.",
             Toolset::Formats,
             Effects::MUTATES_SESSION.union(Effects::ACCESSES_NETWORK),
@@ -275,10 +275,13 @@ impl Tally {
             self.senders.insert(f.source);
             match decode_npdu(&f.data) {
                 Ok(Message::IAm(i)) => {
-                    self.devices.insert(
-                        i.device.instance,
-                        json!({"device_instance": i.device.instance, "mstp_address": f.source, "vendor_id": i.vendor_id, "max_apdu": i.max_apdu}),
-                    );
+                    let mut d = json!({"device_instance": i.device.instance, "mstp_address": f.source, "vendor_id": i.vendor_id, "max_apdu": i.max_apdu});
+                    // A device behind a router: the frame came from the router, the device is elsewhere.
+                    if let Some((net, addr)) = craft_anything_bacnet::npdu_source(&f.data) {
+                        d["routed"] =
+                            json!({"via_mstp_address": f.source, "network": net, "address": addr.iter().map(|b| format!("{b:02x}")).collect::<String>()});
+                    }
+                    self.devices.insert(i.device.instance, d);
                 }
                 Ok(_) => {}
                 Err(_) => self.undecoded += 1,
@@ -953,7 +956,7 @@ fn packets_mstp_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let mut bus = Bus::open(&p.port, baud, mac)?;
     ctx.report(None, format!("Joining at address {mac} at {baud} baud"));
     bus.join(ctx, 3)?;
-    let who_is = craft_anything_bacnet::who_is_npdu(None).map_err(|e| ToolError::invalid(e.to_string()))?;
+    let who_is = craft_anything_bacnet::who_is_npdu_global(None).map_err(|e| ToolError::invalid(e.to_string()))?;
     bus.client.queue(Request::Broadcast { npdu: who_is });
     let until = (Instant::now() + Duration::from_secs(12)).min(deadline);
     while bus.usable(until) {
@@ -963,6 +966,7 @@ fn packets_mstp_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         .tally
         .devices
         .values()
+        .filter(|d| d.get("routed").is_none())
         .filter_map(|d| Some((u8::try_from(d["mstp_address"].as_u64()?).ok()?, u32::try_from(d["device_instance"].as_u64()?).ok()?)))
         .collect();
     let mut reads = Vec::new();
@@ -987,6 +991,19 @@ fn packets_mstp_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
                     format!("Time ran out after {} of {} controller(s); run again with more seconds.", reads.len(), devices.len()),
                 ));
             }
+            let routed = bus.tally.devices.values().filter(|d| d.get("routed").is_some()).count();
+            if routed > 0 {
+                lims.push(Limitation::new(
+                    "routed_devices",
+                    format!("{routed} device(s) answered from behind a router (see devices_found); reading those through the router is not built yet."),
+                ));
+            }
+            if devices.is_empty() && routed == 0 && bus.client.broadcasts_sent > 0 {
+                lims.push(Limitation::new(
+                    "no_answer",
+                    "Who-Is went out but no device answered. The master heard may be polling for other stations without being a BACnet device on this port (for example a port set up to read third-party devices).",
+                ));
+            }
             let points: usize = reads.iter().filter_map(|r| r["objects"].as_array().map(Vec::len)).sum();
             format!(
                 "At {baud} baud from address {mac}: {} controller(s) answered Who-Is; read {} of them, {points} point(s) in all.",
@@ -1005,6 +1022,11 @@ fn packets_mstp_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             "devices_found": bus.tally.devices.values().collect::<Vec<_>>(),
             "controllers": reads,
             "requests_sent": bus.client.requests_sent,
+            "tokens_received": bus.client.ring.tokens,
+            "polls_answered": bus.client.ring.polls_answered,
+            "who_is_sent": bus.client.broadcasts_sent > 0,
+            "frames_by_type": bus.tally.by_type,
+            "data_senders": bus.tally.senders,
             "address_in_use": bus.client.ring.conflict,
             "bus_errors": errors,
         }))

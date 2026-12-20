@@ -244,6 +244,35 @@ pub fn encode_who_is(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
     frame(BVLC_BROADCAST, 0x00, npdu.get(2..).unwrap_or(&[]))
 }
 
+/// A Who-Is NPDU sent to every network (DNET 0xFFFF), so routers pass it on and devices on
+/// other networks answer too.
+pub fn who_is_npdu_global(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
+    let local = who_is_npdu(range)?;
+    let mut npdu = vec![NPDU_VERSION, 0x20, 0xFF, 0xFF, 0x00, 0xFF];
+    npdu.extend_from_slice(local.get(2..).unwrap_or(&[]));
+    Ok(npdu)
+}
+
+/// The network and address an NPDU says it came from, when a router passed it on.
+pub fn npdu_source(npdu: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let mut r = Reader { buf: npdu, pos: 0 };
+    if r.byte().ok()? != NPDU_VERSION {
+        return None;
+    }
+    let control = r.byte().ok()?;
+    if control & 0x20 != 0 {
+        r.take(2).ok()?;
+        let dlen = r.byte().ok()?;
+        r.take(usize::from(dlen)).ok()?;
+    }
+    if control & 0x08 == 0 {
+        return None;
+    }
+    let net = u16::from_be_bytes(r.array::<2>().ok()?);
+    let slen = r.byte().ok()?;
+    Some((net, r.take(usize::from(slen)).ok()?.to_vec()))
+}
+
 /// A Who-Is NPDU with no BACnet/IP header, for an MS/TP data frame.
 pub fn who_is_npdu(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
     let mut apdu = vec![NPDU_VERSION, 0x00, PDU_UNCONFIRMED << 4, SERVICE_WHO_IS];
@@ -671,5 +700,16 @@ mod tests {
         // Answer: not end of file, start 200, three octets.
         let ack = [0x01, 0x00, 0x30, 0x09, 0x06, 0x10, 0x0E, 0x32, 0x00, 0xC8, 0x63, 0xDE, 0xAD, 0x01, 0x0F];
         assert_eq!(decode_npdu(&ack), Ok(Message::AtomicReadFileAck { invoke_id: 9, end_of_file: false, start: 200, data: vec![0xDE, 0xAD, 0x01] }));
+    }
+
+    #[test]
+    fn routed_i_am_keeps_its_source_network() {
+        let global = who_is_npdu_global(None).unwrap();
+        assert_eq!(global, vec![0x01, 0x20, 0xFF, 0xFF, 0x00, 0xFF, 0x10, 0x08]);
+        // An I-Am a router passed on from network 5, station 0x21.
+        let npdu = [0x01, 0x08, 0x00, 0x05, 0x01, 0x21, 0x10, 0x00, 0xC4, 0x02, 0x00, 0x00, 0x2A, 0x22, 0x01, 0xE0, 0x91, 0x03, 0x21, 0x18];
+        assert_eq!(npdu_source(&npdu), Some((5, vec![0x21])));
+        assert!(matches!(decode_npdu(&npdu), Ok(Message::IAm(_))));
+        assert_eq!(npdu_source(&global), None);
     }
 }
