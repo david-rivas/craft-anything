@@ -2179,7 +2179,7 @@ fn packets_bacnet_ip_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             .join("; ")
     };
     let summary = format!(
-        "{} device(s) answered Who-Is ({routed} behind a router); read {} of them, {points} point(s) in all. Routers: {router_text}.",
+        "{} device(s) answered Who-Is ({routed} behind a router); read {} device(s), {points} point(s) in all. Routers: {router_text}.",
         found.len(),
         reads.len()
     );
