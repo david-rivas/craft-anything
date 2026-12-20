@@ -1,0 +1,1 @@
+- `packets_bacnet_ip_scan` now asks every router which networks it reaches (Who-Is-Router-To-Network) and lists the answers under `routers`, with a limitation when no router answers. The BACnet codec reads I-Am-Router-To-Network and other network layer messages instead of refusing them.

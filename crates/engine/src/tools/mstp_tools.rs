@@ -94,7 +94,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "packets_bacnet_ip_scan",
             "Scan a BACnet/IP network",
-            "Find and read BACnet/IP devices on the local network: broadcast a Who-Is to every network (and send it to target when given), list the devices that answer with their IP address and, for devices behind a router (for example controllers on an ARCNET or MS/TP network under a BACnet/IP router), their network and address. Then read each device as packets_mstp_points_read does (name, vendor, model, versions, and up to max_objects objects with name, present value and units), routing requests through the router when needed. Reads only and writes no property. Uses UDP port 47808; the computer's firewall must let answers in.",
+            "Find and read BACnet/IP devices on the local network: ask every router which networks it reaches (Who-Is-Router-To-Network, listed under routers), broadcast a Who-Is to every network (and send it to target when given), list the devices that answer with their IP address and, for devices behind a router (for example controllers on an ARCNET or MS/TP network under a BACnet/IP router), their network and address. Then read each device as packets_mstp_points_read does (name, vendor, model, versions, and up to max_objects objects with name, present value and units), routing requests through the router when needed. Reads only and writes no property. Uses UDP port 47808; the computer's firewall must let answers in.",
             "Find every building controller on an Ethernet network, including ones wired behind it, and list its points.",
             Toolset::Formats,
             Effects::MUTATES_SESSION.union(Effects::ACCESSES_NETWORK),
@@ -1421,15 +1421,19 @@ fn packets_bacnet_ip_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
 
     let who_is = craft_anything_bacnet::who_is_npdu_global(None).map_err(|e| ToolError::invalid(e.to_string()))?;
     let dgram = craft_anything_bacnet::bvlc_wrap(&who_is, true).map_err(|e| ToolError::invalid(e.to_string()))?;
-    ctx.report(None, format!("Sending Who-Is to {broadcast}{}", target.map(|t| format!(" and {t}")).unwrap_or_default()));
+    let who_router = craft_anything_bacnet::bvlc_wrap(&craft_anything_bacnet::who_is_router_npdu(), true).map_err(|e| ToolError::invalid(e.to_string()))?;
+    ctx.report(None, format!("Sending Who-Is and Who-Is-Router-To-Network to {broadcast}{}", target.map(|t| format!(" and {t}")).unwrap_or_default()));
     let mut sent_to = Vec::new();
     for to in std::iter::once(broadcast).chain(target) {
         let addr = SocketAddr::new(IpAddr::V4(to), p.udp_port);
-        match sock.send_to(&dgram, addr) {
+        match sock.send_to(&who_router, addr).and_then(|_| sock.send_to(&dgram, addr)) {
             Ok(_) => sent_to.push(to.to_string()),
             Err(e) => lims.push(Limitation::new("send_failed", format!("Couldn't send to {to}: {e}"))),
         }
     }
+    // Routers that answered: (IP) -> networks they reach.
+    let mut routers: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    let mut network_rejects = 0u64;
 
     // Collect I-Am answers: (instance) -> (reply address, route, json).
     let mut found: BTreeMap<u32, (SocketAddr, Option<craft_anything_bacnet::Route>, Value)> = BTreeMap::new();
@@ -1445,10 +1449,26 @@ fn packets_bacnet_ip_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         };
         datagrams += 1;
         let Ok((npdu, forwarded)) = craft_anything_bacnet::bvlc_unwrap(buf.get(..n).unwrap_or(&[])) else { continue };
-        let Ok(Message::IAm(i)) = decode_npdu(npdu) else { continue };
         let reply_to = match forwarded {
             Some((ip, port)) => SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port),
             None => from,
+        };
+        let i = match decode_npdu(npdu) {
+            Ok(Message::IAm(i)) => i,
+            Ok(Message::IAmRouter { networks }) => {
+                let list = routers.entry(reply_to.to_string()).or_default();
+                for n in networks {
+                    if !list.contains(&n) {
+                        list.push(n);
+                    }
+                }
+                continue;
+            }
+            Ok(Message::NetworkMessage { message_type: 3 }) => {
+                network_rejects += 1;
+                continue;
+            }
+            _ => continue,
         };
         let route = craft_anything_bacnet::npdu_source(npdu).map(|(network, address)| craft_anything_bacnet::Route { network, address });
         let mut d = json!({"device_instance": i.device.instance, "ip": reply_to.to_string(), "vendor_id": i.vendor_id, "max_apdu": i.max_apdu});
@@ -1488,13 +1508,39 @@ fn packets_bacnet_ip_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     }
     let points: usize = reads.iter().filter_map(|r| r["objects"].as_array().map(Vec::len)).sum();
     let routed = found.values().filter(|(_, r, _)| r.is_some()).count();
-    let summary = format!("{} device(s) answered Who-Is ({routed} behind a router); read {} of them, {points} point(s) in all.", found.len(), reads.len());
+    if !found.is_empty() && routers.is_empty() {
+        lims.push(Limitation::new(
+            "no_router",
+            "No device answered Who-Is-Router-To-Network, so nothing here routes to another BACnet network. A controller with a second network port (ARCNET or MS/TP) passes on traffic only once that port is set up as a routed network with its own network number.",
+        ));
+    } else if routed == 0 && !routers.is_empty() {
+        lims.push(Limitation::new(
+            "router_empty",
+            "A router lists other networks, but no device on them answered Who-Is. Check wiring, addresses and baud rate on those networks.",
+        ));
+    }
+    let router_text = if routers.is_empty() {
+        "no router answered".to_string()
+    } else {
+        routers
+            .iter()
+            .map(|(ip, nets)| format!("{ip} routes to network(s) {}", nets.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let summary = format!(
+        "{} device(s) answered Who-Is ({routed} behind a router); read {} of them, {points} point(s) in all. Routers: {router_text}.",
+        found.len(),
+        reads.len()
+    );
     let subject = Subject { kind: "network".into(), sha256: None, name: Some(broadcast.to_string()) };
     let e = builder(ctx, "packets_bacnet_ip_scan", subject, params_json(&p))
         .result(json!({
             "who_is_sent_to": sent_to,
             "listening_on_bacnet_port": on_bacnet_port,
             "datagrams_received": datagrams,
+            "routers": routers.iter().map(|(ip, nets)| json!({"ip": ip, "networks": nets})).collect::<Vec<_>>(),
+            "reject_message_to_network": network_rejects,
             "devices_found": found.values().map(|(_, _, d)| d.clone()).collect::<Vec<_>>(),
             "devices": reads,
         }))

@@ -28,6 +28,8 @@ const PDU_REJECT: u8 = 0x6;
 const PDU_ABORT: u8 = 0x7;
 
 const SERVICE_I_AM: u8 = 0x00;
+const NETWORK_WHO_IS_ROUTER: u8 = 0x00;
+const NETWORK_I_AM_ROUTER: u8 = 0x01;
 const SERVICE_WHO_IS: u8 = 0x08;
 const SERVICE_READ_PROPERTY: u8 = 0x0C;
 const SERVICE_ATOMIC_READ_FILE: u8 = 0x06;
@@ -198,6 +200,14 @@ pub enum Message {
         invoke_id: u8,
         reason: u8,
     },
+    /// A router's I-Am-Router-To-Network: the networks it can reach.
+    IAmRouter {
+        networks: Vec<u16>,
+    },
+    /// A network layer message of another type (for example Reject-Message-To-Network).
+    NetworkMessage {
+        message_type: u8,
+    },
     /// A valid frame of a kind this reader does not use.
     Other {
         pdu_type: u8,
@@ -251,6 +261,11 @@ pub fn who_is_npdu_global(range: Option<(u32, u32)>) -> Result<Vec<u8>, Error> {
     let mut npdu = vec![NPDU_VERSION, 0x20, 0xFF, 0xFF, 0x00, 0xFF];
     npdu.extend_from_slice(local.get(2..).unwrap_or(&[]));
     Ok(npdu)
+}
+
+/// A Who-Is-Router-To-Network NPDU asking every router to list the networks it reaches.
+pub fn who_is_router_npdu() -> Vec<u8> {
+    vec![NPDU_VERSION, 0x80, NETWORK_WHO_IS_ROUTER]
 }
 
 /// The network and address an NPDU says it came from, when a router passed it on.
@@ -609,6 +624,18 @@ fn read_property_ack(r: &mut Reader<'_>, invoke_id: u8) -> Result<Message, Error
     Ok(Message::ReadPropertyAck { invoke_id, object, property, array_index, values })
 }
 
+fn network_message(r: &mut Reader<'_>) -> Result<Message, Error> {
+    let message_type = r.byte()?;
+    if message_type != NETWORK_I_AM_ROUTER {
+        return Ok(Message::NetworkMessage { message_type });
+    }
+    let mut networks = Vec::new();
+    while r.pos < r.buf.len() {
+        networks.push(u16::from_be_bytes(r.array::<2>()?));
+    }
+    Ok(Message::IAmRouter { networks })
+}
+
 /// Parses one BACnet/IP datagram. Frames routed through other networks are read too.
 pub fn decode(datagram: &[u8]) -> Result<Message, Error> {
     if datagram.len() > MAX_FRAME {
@@ -644,9 +671,6 @@ fn decode_npdu_from(r: &mut Reader<'_>) -> Result<Message, Error> {
         return Err(Error::Malformed("NPDU version"));
     }
     let control = r.byte()?;
-    if control & 0x80 != 0 {
-        return Err(Error::Unsupported("network layer message"));
-    }
     if control & 0x20 != 0 {
         r.take(2)?;
         let dlen = r.byte()?;
@@ -659,6 +683,9 @@ fn decode_npdu_from(r: &mut Reader<'_>) -> Result<Message, Error> {
     }
     if control & 0x20 != 0 {
         r.byte()?; // hop count
+    }
+    if control & 0x80 != 0 {
+        return network_message(r);
     }
     let first = r.byte()?;
     match first >> 4 {
@@ -795,5 +822,14 @@ mod tests {
         assert_eq!(bvlc_unwrap(&dgram).unwrap(), (&npdu[..], None));
         let plain = read_property_npdu_routed(4, ai, property::PRESENT_VALUE, None, None);
         assert_eq!(plain.get(..2), Some(&[0x01, 0x04][..]));
+    }
+
+    #[test]
+    fn router_lists_its_networks() {
+        assert_eq!(decode_npdu(&[0x01, 0x80, 0x01, 0x00, 0x05, 0x09, 0x99]).unwrap(), Message::IAmRouter { networks: vec![5, 0x999] });
+        // A router that answered for a far network carries its own source; a cut-off list is refused.
+        assert!(decode_npdu(&[0x01, 0x88, 0x00, 0x05, 0x01, 0x07, 0x01, 0x00, 0x05, 0x00]).is_err());
+        assert!(matches!(decode_npdu(&[0x01, 0x80, 0x03, 0x01, 0x00, 0x05]).unwrap(), Message::NetworkMessage { message_type: 3 }));
+        assert_eq!(decode_npdu(&who_is_router_npdu()).unwrap(), Message::NetworkMessage { message_type: 0 });
     }
 }
