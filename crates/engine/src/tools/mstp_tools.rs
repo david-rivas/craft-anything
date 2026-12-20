@@ -70,6 +70,17 @@ pub fn specs() -> Vec<ToolSpec> {
             packets_mstp_probe,
         ),
         spec(
+            "packets_bacnet_ptp_probe",
+            "Probe a serial port for a BACnet Point-To-Point link",
+            "Try to open a BACnet Point-To-Point (PTP, ASHRAE 135 clause 10) session on a serial port, the BACnet standard for a direct cable to one device: send the PTP trigger, answer or send a connect request, then broadcast one Who-Is and, if a device answers with I-Am, read its name. Disconnects at the end. Reports whether a session opened, every PTP frame type received, the device found and the first raw bytes received, so a port that speaks something else is visible too. Only reads: it writes no property.",
+            "Check whether a controller's serial service port speaks BACnet point-to-point, and who is on it.",
+            Toolset::Formats,
+            Effects::MUTATES_SESSION.union(Effects::ACCESSES_NETWORK),
+            Requires::Nothing,
+            schema_of::<PtpProbeParams>,
+            packets_bacnet_ptp_probe,
+        ),
+        spec(
             "packets_mstp_points_read",
             "Read a BACnet MS/TP controller's points",
             "Join a BACnet MS/TP bus as a master at a free address (mac) through a serial port and read one controller (device_mac) with ReadProperty, one request per token: the device's name, vendor, model and software versions, its object list, and for each object (up to max_objects) its name, present value and, for analog objects, units. Listens 3 seconds first and sends nothing if mac is in use. Only reads: it writes no property. A request with no answer is retried once.",
@@ -158,6 +169,16 @@ fn default_probe_baud() -> u32 {
 
 fn default_probe_wait() -> u64 {
     60
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PtpProbeParams {
+    /// Serial port, for example COM3 or /dev/ttyUSB0.
+    pub port: String,
+    /// Line speed: 9600, 19200, 38400, 57600, 76800 or 115200 (default 115200).
+    #[serde(default = "default_probe_baud")]
+    pub baud: u32,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -610,6 +631,201 @@ fn packets_mstp_probe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         .authority(Authority::OurRun)
         .limitations(lims)
         .coverage(Coverage::complete(answers.len() as u64))
+        .build()?;
+    Ok(ToolOutput::evidence(e))
+}
+
+struct PtpLink<'a> {
+    port: &'a craft_anything_platform::serial::Port,
+    name: &'a str,
+    rx: craft_anything_bacnet::ptp::Receiver,
+    raw: Vec<u8>,
+    bytes: usize,
+    seen: Vec<Value>,
+    start: Instant,
+}
+
+impl PtpLink<'_> {
+    fn read_for(&mut self, ms: u64) -> Result<Vec<craft_anything_bacnet::ptp::Frame>, ToolError> {
+        let until = Instant::now() + Duration::from_millis(ms);
+        let mut buf = [0u8; 512];
+        let mut out = Vec::new();
+        while Instant::now() < until {
+            let n = self.port.read(&mut buf).map_err(|e| ToolError::io(self.name, e))?;
+            let got = buf.get(..n).unwrap_or(&[]);
+            self.bytes += n;
+            let room = PROBE_RAW.saturating_sub(self.raw.len());
+            self.raw.extend(got.iter().take(room));
+            for f in self.rx.push(got) {
+                if self.seen.len() < 40 {
+                    self.seen.push(json!({"ms": self.start.elapsed().as_millis() as u64, "type": craft_anything_bacnet::ptp::frame_type::name(f.frame_type), "data_bytes": f.data.len()}));
+                }
+                out.push(f);
+            }
+        }
+        Ok(out)
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<(), ToolError> {
+        self.port.write_all(bytes).map_err(|e| ToolError::io(self.name, e))
+    }
+
+    fn send(&self, frame_type: u8, data: &[u8]) -> Result<(), ToolError> {
+        let bytes = craft_anything_bacnet::ptp::encode(frame_type, data).ok_or_else(|| ToolError::invalid("frame too long"))?;
+        self.write(&bytes)
+    }
+
+    /// Acknowledges the peer's data frames and returns their NPDUs.
+    fn data_in(&self, frames: &[craft_anything_bacnet::ptp::Frame]) -> Result<Vec<Vec<u8>>, ToolError> {
+        use craft_anything_bacnet::ptp::frame_type as ft;
+        let mut out = Vec::new();
+        for f in frames {
+            let ack = match f.frame_type {
+                ft::DATA_0 => ft::DATA_ACK_0_XON,
+                ft::DATA_1 => ft::DATA_ACK_1_XON,
+                _ => continue,
+            };
+            self.send(ack, &[])?;
+            out.push(f.data.clone());
+        }
+        Ok(out)
+    }
+}
+
+fn packets_bacnet_ptp_probe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    use craft_anything_bacnet::ptp::{TRIGGER, frame_type as ft};
+    let p: PtpProbeParams = parse_params(params)?;
+    check_baud(p.baud)?;
+    let port = craft_anything_platform::serial::Port::open(&p.port, p.baud, Duration::from_millis(5)).map_err(|e| open_error(&p.port, e))?;
+    let mut link = PtpLink {
+        port: &port,
+        name: &p.port,
+        rx: craft_anything_bacnet::ptp::Receiver::new(),
+        raw: Vec::new(),
+        bytes: 0,
+        seen: Vec::new(),
+        start: Instant::now(),
+    };
+    ctx.report(None, format!("Listening on {} for 1 s", p.port));
+    let before = link.read_for(1000)?;
+    let bytes_before = link.bytes;
+    let mut steps: Vec<String> = Vec::new();
+    let mut opened_by: Option<&str> = None;
+    let mut pending = before;
+    // 1. Trigger, and wait for the device to ask to connect.
+    for attempt in 1..=2 {
+        ctx.cancel.check()?;
+        if pending.iter().any(|f| f.frame_type == ft::CONNECT_REQUEST) {
+            break;
+        }
+        ctx.report(None, format!("Sending the PTP trigger (try {attempt})"));
+        link.write(TRIGGER)?;
+        steps.push(format!("sent trigger (try {attempt})"));
+        pending = link.read_for(3000)?;
+    }
+    if pending.iter().any(|f| f.frame_type == ft::CONNECT_REQUEST) {
+        link.send(ft::CONNECT_RESPONSE, &[])?;
+        steps.push("device asked to connect; sent connect response".into());
+        opened_by = Some("device");
+    } else {
+        // 2. Ask to connect ourselves.
+        ctx.report(None, "Sending a PTP connect request".to_string());
+        link.send(ft::CONNECT_REQUEST, &[])?;
+        steps.push("sent connect request".into());
+        let got = link.read_for(3000)?;
+        if got.iter().any(|f| f.frame_type == ft::CONNECT_RESPONSE) {
+            steps.push("device answered with connect response".into());
+            opened_by = Some("us");
+        } else if got.iter().any(|f| f.frame_type == ft::CONNECT_REQUEST) {
+            link.send(ft::CONNECT_RESPONSE, &[])?;
+            steps.push("device asked to connect; sent connect response".into());
+            opened_by = Some("device");
+        }
+    }
+
+    let mut devices: Vec<Value> = Vec::new();
+    let mut npdus_seen = 0usize;
+    if opened_by.is_some() {
+        ctx.report(None, "Connected; sending Who-Is".to_string());
+        let who_is = craft_anything_bacnet::who_is_npdu(None).map_err(|e| ToolError::invalid(e.to_string()))?;
+        link.send(ft::DATA_0, &who_is)?;
+        steps.push("sent Who-Is".into());
+        let mut found: Option<ObjectId> = None;
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until && found.is_none() {
+            ctx.cancel.check()?;
+            let frames = link.read_for(200)?;
+            for npdu in link.data_in(&frames)? {
+                npdus_seen += 1;
+                if let Ok(Message::IAm(i)) = decode_npdu(&npdu) {
+                    devices.push(json!({"device_instance": i.device.instance, "vendor_id": i.vendor_id, "max_apdu": i.max_apdu}));
+                    found = Some(i.device);
+                }
+            }
+        }
+        if let Some(dev) = found {
+            let req = craft_anything_bacnet::read_property_npdu(1, dev, property::OBJECT_NAME, None);
+            link.send(ft::DATA_1, &req)?;
+            steps.push("sent ReadProperty object-name".into());
+            let until = Instant::now() + Duration::from_secs(3);
+            'wait: while Instant::now() < until {
+                ctx.cancel.check()?;
+                let frames = link.read_for(200)?;
+                for npdu in link.data_in(&frames)? {
+                    npdus_seen += 1;
+                    if let Ok(Message::ReadPropertyAck { values, .. }) = decode_npdu(&npdu) {
+                        if let Some(d) = devices.first_mut() {
+                            d["name"] = values.first().map(value_json).unwrap_or(Value::Null);
+                        }
+                        break 'wait;
+                    }
+                }
+            }
+        }
+        link.send(ft::DISCONNECT_REQUEST, &[])?;
+        steps.push("sent disconnect request".into());
+        link.read_for(1000)?;
+    }
+
+    let mut lims = Vec::new();
+    if opened_by.is_none() {
+        lims.push(Limitation::new(
+            "no_session",
+            if link.bytes > 0 {
+                "No PTP session opened, but bytes came back (see raw_hex): the port may speak another protocol or run at another speed."
+            } else {
+                "Nothing came back at all. Check wiring and polarity, the adapter mode (RS-485 2-wire, echo off, or RS-232 for an EIA-232 port), the speed, and that the port is set to PTP."
+            },
+        ));
+    } else if devices.is_empty() {
+        lims.push(Limitation::new("no_i_am", "A PTP session opened but no device answered Who-Is."));
+    }
+    let summary = match (opened_by, devices.first()) {
+        (None, _) => format!("No BACnet PTP session opened at {} baud; {} byte(s) received.", p.baud, link.bytes),
+        (Some(_), None) => format!("A BACnet PTP session opened at {} baud, but no device answered Who-Is.", p.baud),
+        (Some(_), Some(d)) => format!("BACnet PTP works at {} baud: device {} answered.", p.baud, d["device_instance"]),
+    };
+    let e = builder(ctx, "packets_bacnet_ptp_probe", port_subject(&p.port), params_json(&p))
+        .result(json!({
+            "port": p.port,
+            "baud": p.baud,
+            "session_opened": opened_by.is_some(),
+            "opened_by": opened_by,
+            "steps": steps,
+            "devices": devices,
+            "data_frames_received": npdus_seen,
+            "frames_received": link.seen,
+            "bytes": link.bytes,
+            "bytes_before_trigger": bytes_before,
+            "crc_errors": link.rx.crc_errors,
+            "stray_bytes": link.rx.stray_bytes,
+            "raw_hex": hex(&link.raw),
+        }))
+        .summary(summary)
+        .confidence(Confidence::Observed)
+        .authority(Authority::OurRun)
+        .limitations(lims)
+        .coverage(Coverage::complete(devices.len() as u64))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }

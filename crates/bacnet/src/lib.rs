@@ -7,6 +7,7 @@
 use serde::Serialize;
 
 pub mod mstp;
+pub mod ptp;
 
 /// UDP port BACnet/IP uses unless a site changes it (0xBAC0).
 pub const DEFAULT_PORT: u16 = 47808;
