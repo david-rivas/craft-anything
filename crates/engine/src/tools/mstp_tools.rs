@@ -81,6 +81,17 @@ pub fn specs() -> Vec<ToolSpec> {
             packets_bacnet_ptp_probe,
         ),
         spec(
+            "packets_bacnet_ip_files_backup",
+            "Back up a BACnet/IP controller's files",
+            "Copy every file object of one BACnet/IP device (target, its IP address) to a folder with AtomicReadFile, saving each exactly as sent with its size and SHA-256, so the controller's setup can be kept before it is changed. Files whose name contains a word in skip (default ROC and MAIN, the vendor firmware) are left alone. Only reads: it writes nothing to the device. Vendor files stay in the vendor's own format; this tool does not decode them.",
+            "Keep a copy of a network controller's files before changing it.",
+            Toolset::Formats,
+            Effects::MUTATES_SESSION.union(Effects::ACCESSES_NETWORK),
+            Requires::Nothing,
+            schema_of::<IpBackupParams>,
+            packets_bacnet_ip_files_backup,
+        ),
+        spec(
             "packets_mstp_points_read",
             "Read a BACnet MS/TP controller's points",
             "Join a BACnet MS/TP bus as a master at a free address (mac) through a serial port and read one controller (device_mac) with ReadProperty, one request per token: the device's name, vendor, model and software versions, its object list, and for each object (up to max_objects) its name, present value and, for analog objects, units. Listens 3 seconds first and sends nothing if mac is in use. Only reads: it writes no property. A request with no answer is retried once.",
@@ -183,6 +194,37 @@ pub struct PtpProbeParams {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct IpBackupParams {
+    /// The device's IP address, for example 192.168.10.229.
+    pub target: String,
+    /// This computer's address on that network, to pick the network card (default: any).
+    #[serde(default)]
+    pub local_ip: Option<String>,
+    /// BACnet/IP UDP port (default 47808).
+    #[serde(default = "default_bacnet_port")]
+    pub udp_port: u16,
+    /// The device's instance; the wildcard 4194303 when omitted.
+    #[serde(default)]
+    pub device_instance: Option<u32>,
+    /// Absolute folder to save the files in; created when missing.
+    pub out_dir: String,
+    /// Files whose name contains any of these words (any case) are skipped; default ["ROC", "MAIN"].
+    #[serde(default = "default_ip_backup_skip")]
+    pub skip: Vec<String>,
+    /// Largest file to copy, in bytes (default 4 MiB, at most 16 MiB).
+    #[serde(default = "default_backup_max")]
+    pub max_file_bytes: u32,
+    /// Longest time, 10 to 900 seconds (default 300). It stops sooner when done.
+    #[serde(default = "default_scan_seconds")]
+    pub seconds: u32,
+}
+
+fn default_ip_backup_skip() -> Vec<String> {
+    vec!["ROC".into(), "MAIN".into()]
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WhoIsParams {
     /// Serial port, for example COM3 or /dev/ttyUSB0.
     pub port: String,
@@ -270,12 +312,74 @@ fn value_json(v: &craft_anything_bacnet::Value) -> Value {
         V::Double(f) => json!(f),
         V::CharacterString(s) => json!(s),
         V::OctetString(b) => json!(b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
-        V::BitString { unused_bits, bytes } => json!({"unused_bits": unused_bits, "bytes": bytes}),
-        V::Date(d) => json!(d),
-        V::Time(t) => json!(t),
+        V::BitString { unused_bits, bytes } => {
+            let total = (bytes.len() * 8).saturating_sub(usize::from(*unused_bits));
+            let set: Vec<usize> = (0..total).filter(|i| bytes.get(i / 8).is_some_and(|b| b & (0x80 >> (i % 8)) != 0)).collect();
+            json!({"set_bits": set, "bits": total})
+        }
+        V::Date(d) => json!(date_text(*d)),
+        V::Time(t) => json!(time_text(*t)),
+        V::Context { tag, data } => json!({"context": tag, "hex": data.iter().map(|x| format!("{x:02x}")).collect::<String>()}),
+        V::Open(n) => json!({"open": n}),
+        V::Close(n) => json!({"close": n}),
         V::ObjectId(o) => {
             json!({"type": object_type::name(o.object_type).map(str::to_string).unwrap_or_else(|| o.object_type.to_string()), "instance": o.instance})
         }
+    }
+}
+
+fn two(v: u8) -> String {
+    if v == 255 { "??".into() } else { format!("{v:02}") }
+}
+
+/// A BACnet Date as text, `?` for fields the device left unspecified (any year, month or day).
+fn date_text([y, mo, d, _]: [u8; 4]) -> String {
+    let year = if y == 255 { "????".to_string() } else { (1900 + u32::from(y)).to_string() };
+    format!("{year}-{}-{}", two(mo), two(d))
+}
+
+fn time_text([h, mi, s, _]: [u8; 4]) -> String {
+    format!("{}:{}:{}", two(h), two(mi), two(s))
+}
+
+/// A calendar's date list: single dates, date ranges and month/week/day patterns.
+fn date_list_json(values: &[craft_anything_bacnet::Value]) -> Value {
+    use craft_anything_bacnet::Value as V;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(v) = values.get(i) {
+        match v {
+            V::Date(d) => out.push(json!({"date": date_text(*d)})),
+            V::Context { tag: 0, data } if data.len() == 4 => out.push(json!({"date": date_text([data[0], data[1], data[2], data[3]])})),
+            V::Open(1) => {
+                if let (Some(V::Date(a)), Some(V::Date(b))) = (values.get(i + 1), values.get(i + 2)) {
+                    out.push(json!({"from": date_text(*a), "to": date_text(*b)}));
+                    i += 3;
+                } else {
+                    out.push(json!({"unreadable": "date range"}));
+                }
+            }
+            V::Context { tag: 2, data } if data.len() == 3 => {
+                let f = |b: u8| if b == 255 { json!("any") } else { json!(b) };
+                out.push(json!({"month": f(data[0]), "week_of_month": f(data[1]), "day_of_week": f(data[2])}));
+            }
+            V::Close(_) => {}
+            other => out.push(value_json(other)),
+        }
+        i += 1;
+    }
+    json!(out)
+}
+
+fn system_status_name(s: u64) -> Value {
+    match s {
+        0 => json!("operational"),
+        1 => json!("operational-read-only"),
+        2 => json!("download-required"),
+        3 => json!("download-in-progress"),
+        4 => json!("non-operational"),
+        5 => json!("backup-in-progress"),
+        n => json!(n),
     }
 }
 
@@ -315,6 +419,19 @@ fn property_key(prop: u32) -> &'static str {
         property::MODIFICATION_DATE => "modification_date",
         property::INSTANCE_OF => "instance_of",
         property::PROGRAM_STATE => "program_state",
+        property::SYSTEM_STATUS => "system_status",
+        property::LOCAL_DATE => "local_date",
+        property::LOCAL_TIME => "local_time",
+        property::LOCATION => "location",
+        property::DATABASE_REVISION => "database_revision",
+        property::PROTOCOL_REVISION => "protocol_revision",
+        property::APDU_TIMEOUT => "apdu_timeout_ms",
+        property::PROTOCOL_SERVICES_SUPPORTED => "services_supported_bits",
+        property::PROTOCOL_OBJECT_TYPES_SUPPORTED => "object_types_supported_bits",
+        property::DATE_LIST => "date_list",
+        property::PRIORITY => "priority",
+        property::ACK_REQUIRED => "ack_required_bits",
+        property::RECIPIENT_LIST => "recipient_list",
         _ => "other",
     }
 }
@@ -1059,6 +1176,8 @@ impl DeviceRead {
 trait Asker {
     /// The answer, or `None` when none came after a retry.
     fn ask(&mut self, ctx: &Ctx<'_>, object: ObjectId, property: u32, index: Option<u32>) -> Result<Option<Message>, ToolError>;
+    /// Sends any confirmed request, built from an invoke id, and returns the answer (retried once).
+    fn request(&mut self, ctx: &Ctx<'_>, build: &dyn Fn(u8) -> Vec<u8>) -> Result<Option<Message>, ToolError>;
     /// False once time is up or the link can no longer be used.
     fn alive(&self) -> bool;
 }
@@ -1076,6 +1195,10 @@ impl Asker for MstpAsker<'_> {
         self.bus.request(ctx, self.dest, &|id| craft_anything_bacnet::read_property_npdu(id, object, property, index), self.deadline, &mut self.next_id)
     }
 
+    fn request(&mut self, ctx: &Ctx<'_>, build: &dyn Fn(u8) -> Vec<u8>) -> Result<Option<Message>, ToolError> {
+        self.bus.request(ctx, self.dest, build, self.deadline, &mut self.next_id)
+    }
+
     fn alive(&self) -> bool {
         self.bus.usable(self.deadline)
     }
@@ -1084,12 +1207,26 @@ impl Asker for MstpAsker<'_> {
 /// Reads one device with ReadProperty, one request at a time, until done or the asker gives up.
 fn read_device(ctx: &Ctx<'_>, asker: &mut dyn Asker, instance: u32, max_objects: u32) -> Result<DeviceRead, ToolError> {
     let device = ObjectId::new(object_type::DEVICE, instance).ok_or_else(|| ToolError::invalid("device_instance must be 0 to 4194303"))?;
-    let mut work: VecDeque<Ask> =
-        [property::OBJECT_NAME, property::VENDOR_NAME, property::MODEL_NAME, property::FIRMWARE_REVISION, property::APPLICATION_SOFTWARE_VERSION]
-            .into_iter()
-            .map(Ask::Device)
-            .chain([Ask::ListCount])
-            .collect();
+    let mut work: VecDeque<Ask> = [
+        property::OBJECT_NAME,
+        property::VENDOR_NAME,
+        property::MODEL_NAME,
+        property::FIRMWARE_REVISION,
+        property::APPLICATION_SOFTWARE_VERSION,
+        property::SYSTEM_STATUS,
+        property::LOCATION,
+        property::LOCAL_DATE,
+        property::LOCAL_TIME,
+        property::DATABASE_REVISION,
+        property::PROTOCOL_REVISION,
+        property::APDU_TIMEOUT,
+        property::PROTOCOL_SERVICES_SUPPORTED,
+        property::PROTOCOL_OBJECT_TYPES_SUPPORTED,
+    ]
+    .into_iter()
+    .map(Ask::Device)
+    .chain([Ask::ListCount])
+    .collect();
     let mut r = DeviceRead { info: serde_json::Map::new(), objects: BTreeMap::new(), list_count: None, error_answers: 0, no_answer: 0, unfinished: 0 };
     while asker.alive() {
         let Some(ask) = work.pop_front() else { break };
@@ -1122,7 +1259,12 @@ fn read_device(ctx: &Ctx<'_>, asker: &mut dyn Asker, instance: u32, max_objects:
         let err = || json!({"error": outcome.as_ref().err()});
         match ask {
             Ask::Device(prop) => {
-                r.info.insert(property_key(prop).into(), first.as_ref().map(value_json).unwrap_or_else(err));
+                let v = match (&first, prop) {
+                    (Some(craft_anything_bacnet::Value::Enumerated(st)), property::SYSTEM_STATUS) => system_status_name(*st),
+                    (Some(v), _) => value_json(v),
+                    (None, _) => err(),
+                };
+                r.info.insert(property_key(prop).into(), v);
             }
             Ask::ListCount => match first {
                 Some(craft_anything_bacnet::Value::Unsigned(n)) => {
@@ -1153,6 +1295,8 @@ fn read_device(ctx: &Ctx<'_>, asker: &mut dyn Asker, instance: u32, max_objects:
                     let extra: &[u32] = match o.object_type {
                         object_type::FILE => &[property::DESCRIPTION, property::FILE_TYPE, property::FILE_SIZE, property::MODIFICATION_DATE],
                         object_type::PROGRAM => &[property::DESCRIPTION, property::INSTANCE_OF, property::PROGRAM_STATE],
+                        object_type::CALENDAR => &[property::DATE_LIST],
+                        object_type::NOTIFICATION_CLASS => &[property::PRIORITY, property::ACK_REQUIRED, property::RECIPIENT_LIST],
                         _ => &[],
                     };
                     work.extend(extra.iter().map(|prop| Ask::Prop(o, *prop)));
@@ -1166,6 +1310,10 @@ fn read_device(ctx: &Ctx<'_>, asker: &mut dyn Asker, instance: u32, max_objects:
                             json!(if *b == 0 { "inactive" } else { "active" })
                         }
                         (Some(craft_anything_bacnet::Value::Enumerated(st)), property::PROGRAM_STATE) => json!(program_state_name(*st)),
+                        (_, property::DATE_LIST) if outcome.is_ok() => outcome.as_ref().map(|v| date_list_json(v)).unwrap_or_else(|_| err()),
+                        (_, property::RECIPIENT_LIST) if outcome.is_ok() => {
+                            outcome.as_ref().map(|v| json!(v.iter().map(value_json).collect::<Vec<_>>())).unwrap_or_else(|_| err())
+                        }
                         (_, property::MODIFICATION_DATE) if date_time_text(outcome.as_ref().ok()).is_some() => json!(date_time_text(outcome.as_ref().ok())),
                         (Some(v), _) => all.clone().unwrap_or_else(|| value_json(v)),
                         (None, _) => err(),
@@ -1506,60 +1654,35 @@ fn safe_name(s: &str) -> String {
     t.chars().take(48).collect()
 }
 
-fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: BackupParams = parse_params(params)?;
-    check_baud(p.baud)?;
-    if !(10..=900).contains(&p.seconds) {
-        return Err(ToolError::invalid("seconds must be 10 to 900"));
-    }
-    if p.max_file_bytes == 0 || p.max_file_bytes > (16 << 20) {
-        return Err(ToolError::invalid("max_file_bytes must be 1 to 16777216"));
-    }
-    if p.mac > MAX_MASTER || p.device_mac == p.mac || p.device_mac == 0xFF {
-        return Err(ToolError::invalid(format!("mac must be 0 to {MAX_MASTER}, and device_mac another station's address")));
-    }
-    let out = std::path::PathBuf::from(&p.out_dir);
-    if !out.is_absolute() {
-        return Err(ToolError::invalid(format!("{:?} is not an absolute folder", p.out_dir)));
-    }
-    let instance = p.device_instance.unwrap_or(WILDCARD_DEVICE);
-    let device = ObjectId::new(object_type::DEVICE, instance).ok_or_else(|| ToolError::invalid("device_instance must be 0 to 4194303"))?;
-    std::fs::create_dir_all(&out).map_err(|e| ToolError::io(&p.out_dir, e))?;
+struct BackupOpts<'a> {
+    instance: u32,
+    out: &'a std::path::Path,
+    skip: &'a [String],
+    max_file_bytes: u32,
+}
 
-    let mut bus = Bus::open(&p.port, p.baud, p.mac)?;
-    let deadline = bus.start + Duration::from_secs(u64::from(p.seconds));
-    ctx.report(None, format!("Listening on {} for 3 s before joining at address {}", p.port, p.mac));
-    bus.join(ctx, 3)?;
-    let mut id = 0u8;
+/// Copies a device's file objects with AtomicReadFile (stream access), saving each as-is.
+/// Returns the object count, the number of file objects found, and one record per file.
+fn backup_files(ctx: &Ctx<'_>, asker: &mut dyn Asker, opts: &BackupOpts<'_>, lims: &mut Vec<Limitation>) -> Result<(u64, usize, Vec<Value>), ToolError> {
+    let device = ObjectId::new(object_type::DEVICE, opts.instance).ok_or_else(|| ToolError::invalid("device_instance must be 0 to 4194303"))?;
     let first = |m: Option<Message>| match m {
         Some(Message::ReadPropertyAck { values, .. }) => values.into_iter().next(),
         _ => None,
     };
 
     // The file objects, from the object list.
-    let mut lims = Vec::new();
-    let count = match first(bus.request(
-        ctx,
-        p.device_mac,
-        &|i| craft_anything_bacnet::read_property_npdu(i, device, property::OBJECT_LIST, Some(0)),
-        deadline,
-        &mut id,
-    )?) {
+    let count = match first(asker.request(ctx, &|i| craft_anything_bacnet::read_property_npdu(i, device, property::OBJECT_LIST, Some(0)))?) {
         Some(craft_anything_bacnet::Value::Unsigned(n)) => n,
         _ => 0,
     };
     let mut files = Vec::new();
     for i in 1..=count.min(2000) as u32 {
-        if !bus.usable(deadline) {
+        if !asker.alive() {
             break;
         }
-        if let Some(craft_anything_bacnet::Value::ObjectId(o)) = first(bus.request(
-            ctx,
-            p.device_mac,
-            &|n| craft_anything_bacnet::read_property_npdu(n, device, property::OBJECT_LIST, Some(i)),
-            deadline,
-            &mut id,
-        )?) && o.object_type == object_type::FILE
+        if let Some(craft_anything_bacnet::Value::ObjectId(o)) =
+            first(asker.request(ctx, &|n| craft_anything_bacnet::read_property_npdu(n, device, property::OBJECT_LIST, Some(i)))?)
+            && o.object_type == object_type::FILE
         {
             files.push(o);
         }
@@ -1568,40 +1691,33 @@ fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
 
     let mut saved = Vec::new();
     for f in &files {
-        if !bus.usable(deadline) {
+        if !asker.alive() {
             break;
         }
-        let name = match first(bus.request(
-            ctx,
-            p.device_mac,
-            &|n| craft_anything_bacnet::read_property_npdu(n, *f, property::OBJECT_NAME, None),
-            deadline,
-            &mut id,
-        )?) {
+        let name = match first(asker.request(ctx, &|n| craft_anything_bacnet::read_property_npdu(n, *f, property::OBJECT_NAME, None))?) {
             Some(craft_anything_bacnet::Value::CharacterString(s)) => s,
             _ => format!("file{}", f.instance),
         };
         let lower = name.to_lowercase();
-        if p.skip.iter().any(|w| !w.is_empty() && lower.contains(&w.to_lowercase())) {
+        if opts.skip.iter().any(|w| !w.is_empty() && lower.contains(&w.to_lowercase())) {
             saved.push(json!({"file_instance": f.instance, "name": name, "skipped": true}));
             continue;
         }
-        let size =
-            match first(bus.request(ctx, p.device_mac, &|n| craft_anything_bacnet::read_property_npdu(n, *f, property::FILE_SIZE, None), deadline, &mut id)?) {
-                Some(craft_anything_bacnet::Value::Unsigned(n)) => Some(n),
-                _ => None,
-            };
+        let size = match first(asker.request(ctx, &|n| craft_anything_bacnet::read_property_npdu(n, *f, property::FILE_SIZE, None))?) {
+            Some(craft_anything_bacnet::Value::Unsigned(n)) => Some(n),
+            _ => None,
+        };
         ctx.report(None, format!("Copying {name} ({} bytes)", size.map(|s| s.to_string()).unwrap_or_else(|| "size unknown".into())));
         let mut data: Vec<u8> = Vec::new();
         let mut problem: Option<String> = None;
         let mut complete = false;
-        while bus.usable(deadline) {
-            if data.len() >= p.max_file_bytes as usize {
-                problem = Some(format!("stopped at the {} byte limit", p.max_file_bytes));
+        while asker.alive() {
+            if data.len() >= opts.max_file_bytes as usize {
+                problem = Some(format!("stopped at the {} byte limit", opts.max_file_bytes));
                 break;
             }
             let start = data.len() as u32;
-            match bus.request(ctx, p.device_mac, &|n| craft_anything_bacnet::atomic_read_file_npdu(n, *f, start, FILE_CHUNK), deadline, &mut id)? {
+            match asker.request(ctx, &|n| craft_anything_bacnet::atomic_read_file_npdu(n, *f, start, FILE_CHUNK))? {
                 Some(Message::AtomicReadFileAck { end_of_file, start: at, data: chunk, .. }) => {
                     if at != i64::from(start) {
                         problem = Some(format!("asked for offset {start}, got {at}"));
@@ -1637,8 +1753,8 @@ fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         if !complete && problem.is_none() {
             problem = Some("time ran out".into());
         }
-        let file_name = format!("device{instance}-file{}-{}.bin", f.instance, safe_name(&name));
-        let path = out.join(&file_name);
+        let file_name = format!("device{}-file{}-{}.bin", opts.instance, f.instance, safe_name(&name));
+        let path = opts.out.join(&file_name);
         if !data.is_empty() {
             std::fs::write(&path, &data).map_err(|e| ToolError::io(path.display(), e))?;
         }
@@ -1658,6 +1774,39 @@ fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         }));
     }
 
+    Ok((count, files.len(), saved))
+}
+
+fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: BackupParams = parse_params(params)?;
+    check_baud(p.baud)?;
+    if !(10..=900).contains(&p.seconds) {
+        return Err(ToolError::invalid("seconds must be 10 to 900"));
+    }
+    if p.max_file_bytes == 0 || p.max_file_bytes > (16 << 20) {
+        return Err(ToolError::invalid("max_file_bytes must be 1 to 16777216"));
+    }
+    if p.mac > MAX_MASTER || p.device_mac == p.mac || p.device_mac == 0xFF {
+        return Err(ToolError::invalid(format!("mac must be 0 to {MAX_MASTER}, and device_mac another station's address")));
+    }
+    let out = std::path::PathBuf::from(&p.out_dir);
+    if !out.is_absolute() {
+        return Err(ToolError::invalid(format!("{:?} is not an absolute folder", p.out_dir)));
+    }
+    let instance = p.device_instance.unwrap_or(WILDCARD_DEVICE);
+    ObjectId::new(object_type::DEVICE, instance).ok_or_else(|| ToolError::invalid("device_instance must be 0 to 4194303"))?;
+    std::fs::create_dir_all(&out).map_err(|e| ToolError::io(&p.out_dir, e))?;
+
+    let mut bus = Bus::open(&p.port, p.baud, p.mac)?;
+    let deadline = bus.start + Duration::from_secs(u64::from(p.seconds));
+    ctx.report(None, format!("Listening on {} for 3 s before joining at address {}", p.port, p.mac));
+    bus.join(ctx, 3)?;
+    let mut lims = Vec::new();
+    let opts = BackupOpts { instance, out: &out, skip: &p.skip, max_file_bytes: p.max_file_bytes };
+    let (count, files_found, saved) = {
+        let mut asker = MstpAsker { bus: &mut bus, dest: p.device_mac, deadline, next_id: 0 };
+        backup_files(ctx, &mut asker, &opts, &mut lims)?
+    };
     let errors = bus.rx.errors;
     bus.tally.wiring_limits(errors, &mut lims);
     lims.push(Limitation::new(
@@ -1673,7 +1822,7 @@ fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         None => {
             let ok = saved.iter().filter(|s| s["complete"] == true).count();
             let skipped = saved.iter().filter(|s| s["skipped"] == true).count();
-            format!("Found {} file(s) on device {instance}; skipped {skipped}; copied {ok} completely into {}.", files.len(), out.display())
+            format!("Found {files_found} file(s) on device {instance}; skipped {skipped}; copied {ok} completely into {}.", out.display())
         }
     };
     let e = builder(ctx, "packets_mstp_files_backup", port_subject(&p.port), params_json(&p))
@@ -1739,10 +1888,15 @@ const IP_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Asker for IpAsker<'_> {
     fn ask(&mut self, ctx: &Ctx<'_>, object: ObjectId, property: u32, index: Option<u32>) -> Result<Option<Message>, ToolError> {
+        let route = self.route.clone();
+        self.request(ctx, &|id| craft_anything_bacnet::read_property_npdu_routed(id, object, property, index, route.as_ref()))
+    }
+
+    fn request(&mut self, ctx: &Ctx<'_>, build: &dyn Fn(u8) -> Vec<u8>) -> Result<Option<Message>, ToolError> {
         for _ in 0..2 {
             self.next_id = self.next_id.wrapping_add(1);
             let id = self.next_id;
-            let npdu = craft_anything_bacnet::read_property_npdu_routed(id, object, property, index, self.route.as_ref());
+            let npdu = build(id);
             let dgram = craft_anything_bacnet::bvlc_wrap(&npdu, false).map_err(|e| ToolError::invalid(e.to_string()))?;
             self.sock.send_to(&dgram, self.to).map_err(|e| ToolError::io(self.to, e))?;
             let until = (Instant::now() + IP_REPLY_TIMEOUT).min(self.deadline);
@@ -1787,6 +1941,57 @@ impl Asker for IpAsker<'_> {
 
 fn parse_ip(s: &str, what: &str) -> Result<std::net::Ipv4Addr, ToolError> {
     s.trim().parse().map_err(|_| ToolError::invalid(format!("{what} {s:?} is not an IPv4 address like 192.168.10.229")))
+}
+
+fn packets_bacnet_ip_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+    let p: IpBackupParams = parse_params(params)?;
+    if !(10..=900).contains(&p.seconds) {
+        return Err(ToolError::invalid("seconds must be 10 to 900"));
+    }
+    if p.max_file_bytes == 0 || p.max_file_bytes > (16 << 20) {
+        return Err(ToolError::invalid("max_file_bytes must be 1 to 16777216"));
+    }
+    let target = parse_ip(&p.target, "target")?;
+    let local = p.local_ip.as_deref().map(|l| parse_ip(l, "local_ip")).transpose()?.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let out = std::path::PathBuf::from(&p.out_dir);
+    if !out.is_absolute() {
+        return Err(ToolError::invalid(format!("{:?} is not an absolute folder", p.out_dir)));
+    }
+    let instance = p.device_instance.unwrap_or(WILDCARD_DEVICE);
+    ObjectId::new(object_type::DEVICE, instance).ok_or_else(|| ToolError::invalid("device_instance must be 0 to 4194303"))?;
+    std::fs::create_dir_all(&out).map_err(|e| ToolError::io(&p.out_dir, e))?;
+    let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(local), 0)).map_err(|e| ToolError::io("BACnet/IP socket", e))?;
+    sock.set_read_timeout(Some(Duration::from_millis(200))).map_err(|e| ToolError::io("BACnet/IP socket", e))?;
+    let deadline = Instant::now() + Duration::from_secs(u64::from(p.seconds));
+    let to = SocketAddr::new(IpAddr::V4(target), p.udp_port);
+    let mut asker = IpAsker { sock: &sock, to, route: None, deadline, next_id: 0 };
+    let mut lims = Vec::new();
+    let opts = BackupOpts { instance, out: &out, skip: &p.skip, max_file_bytes: p.max_file_bytes };
+    ctx.report(None, format!("Listing files on {to}"));
+    let (count, files_found, saved) = backup_files(ctx, &mut asker, &opts, &mut lims)?;
+    lims.push(Limitation::new(
+        "raw_bytes",
+        "Files are saved exactly as the controller sent them. A vendor's file stays in its own format: open it with the vendor's tools.",
+    ));
+    let summary = if count == 0 {
+        lims.push(Limitation::new("no_object_list", "The device did not give its object list (no answer or refused), so no files were found."));
+        format!("Device at {to} did not give its object list; nothing was copied.")
+    } else {
+        let ok = saved.iter().filter(|s| s["complete"] == true).count();
+        let skipped = saved.iter().filter(|s| s["skipped"] == true).count();
+        format!("Found {files_found} file(s) on the device at {to}; skipped {skipped}; copied {ok} completely into {}.", out.display())
+    };
+    let subject = Subject { kind: "network".into(), sha256: None, name: Some(to.to_string()) };
+    let e = builder(ctx, "packets_bacnet_ip_files_backup", subject, params_json(&p))
+        .result(json!({"target": to.to_string(), "device_instance": instance, "out_dir": out.display().to_string(), "object_count": count, "files": saved}))
+        .summary(summary)
+        .confidence(Confidence::Observed)
+        .authority(Authority::OurRun)
+        .limitations(lims)
+        .coverage(Coverage::complete(files_found as u64))
+        .build()?;
+    Ok(ToolOutput::evidence(e))
 }
 
 fn packets_bacnet_ip_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {

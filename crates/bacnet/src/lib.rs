@@ -43,9 +43,11 @@ pub mod object_type {
     pub const BINARY_INPUT: u16 = 3;
     pub const BINARY_OUTPUT: u16 = 4;
     pub const BINARY_VALUE: u16 = 5;
+    pub const CALENDAR: u16 = 6;
     pub const DEVICE: u16 = 8;
     pub const FILE: u16 = 10;
     pub const MULTI_STATE_INPUT: u16 = 13;
+    pub const NOTIFICATION_CLASS: u16 = 15;
     pub const PROGRAM: u16 = 16;
     pub const SCHEDULE: u16 = 17;
     pub const MULTI_STATE_VALUE: u16 = 19;
@@ -99,6 +101,19 @@ pub mod property {
     pub const OBJECT_NAME: u32 = 77;
     pub const PRESENT_VALUE: u32 = 85;
     pub const UNITS: u32 = 117;
+    pub const ACK_REQUIRED: u32 = 1;
+    pub const APDU_TIMEOUT: u32 = 11;
+    pub const DATE_LIST: u32 = 23;
+    pub const LOCAL_DATE: u32 = 56;
+    pub const LOCAL_TIME: u32 = 57;
+    pub const LOCATION: u32 = 58;
+    pub const PRIORITY: u32 = 86;
+    pub const PROTOCOL_OBJECT_TYPES_SUPPORTED: u32 = 96;
+    pub const PROTOCOL_SERVICES_SUPPORTED: u32 = 97;
+    pub const RECIPIENT_LIST: u32 = 102;
+    pub const SYSTEM_STATUS: u32 = 112;
+    pub const PROTOCOL_REVISION: u32 = 139;
+    pub const DATABASE_REVISION: u32 = 155;
 }
 
 /// Why a frame could not be built or read.
@@ -153,11 +168,23 @@ pub enum Value {
     Double(f64),
     OctetString(Vec<u8>),
     CharacterString(String),
-    BitString { unused_bits: u8, bytes: Vec<u8> },
+    BitString {
+        unused_bits: u8,
+        bytes: Vec<u8>,
+    },
     Enumerated(u64),
     Date([u8; 4]),
     Time([u8; 4]),
     ObjectId(ObjectId),
+    /// A context-tagged primitive inside a constructed value: its tag number and raw content.
+    Context {
+        tag: u8,
+        data: Vec<u8>,
+    },
+    /// The start of a constructed part, with its context tag number.
+    Open(u8),
+    /// The end of a constructed part, with its context tag number.
+    Close(u8),
 }
 
 /// A device's answer to Who-Is.
@@ -614,12 +641,22 @@ fn read_property_ack(r: &mut Reader<'_>, invoke_id: u8) -> Result<Message, Error
         return Err(Error::Malformed("property value"));
     }
     let mut values = Vec::new();
+    // Constructed values (lists of records) come through as Open, Context and Close items.
+    let mut depth = 0usize;
     loop {
         let tag = r.tag()?;
         match tag.kind {
-            TagKind::Closing if tag.number == 3 => break,
+            TagKind::Closing if depth == 0 && tag.number == 3 => break,
+            TagKind::Closing => {
+                depth = depth.checked_sub(1).ok_or(Error::Malformed("closing tag"))?;
+                values.push(Value::Close(tag.number));
+            }
+            TagKind::Opening => {
+                depth += 1;
+                values.push(Value::Open(tag.number));
+            }
+            TagKind::Context => values.push(Value::Context { tag: tag.number, data: r.content(tag.len)?.to_vec() }),
             TagKind::Application => values.push(application_value(r, &tag)?),
-            _ => return Err(Error::Unsupported("constructed property value")),
         }
     }
     Ok(Message::ReadPropertyAck { invoke_id, object, property, array_index, values })
@@ -832,5 +869,23 @@ mod tests {
         assert!(decode_npdu(&[0x01, 0x88, 0x00, 0x05, 0x01, 0x07, 0x01, 0x00, 0x05, 0x00]).is_err());
         assert!(matches!(decode_npdu(&[0x01, 0x80, 0x03, 0x01, 0x00, 0x05]).unwrap(), Message::NetworkMessage { message_type: 3 }));
         assert_eq!(decode_npdu(&who_is_router_npdu()).unwrap(), Message::NetworkMessage { message_type: 0 });
+    }
+
+    #[test]
+    fn constructed_values_keep_their_structure() {
+        // Calendar 1 date-list: one date, then a [1] date range, then a [0] context date.
+        let body = [
+            0x01, 0x00, 0x30, 0x02, 0x0C, 0x0C, 0x01, 0x80, 0x00, 0x01, 0x19, 0x17, 0x3E, //
+            0xA4, 0x7E, 0x0C, 0x19, 0xFF, //
+            0x1E, 0xA4, 0x7E, 0x0C, 0x18, 0xFF, 0xA4, 0x7F, 0x01, 0x02, 0xFF, 0x1F, //
+            0x0C, 0x7E, 0x07, 0x04, 0xFF, //
+            0x3F,
+        ];
+        let Message::ReadPropertyAck { values, .. } = decode_npdu(&body).unwrap() else { panic!("not an ack") };
+        assert_eq!(values.len(), 6);
+        assert!(matches!(values[1], Value::Open(1)) && matches!(values[4], Value::Close(1)));
+        assert!(matches!(&values[5], Value::Context { tag: 0, data } if data.len() == 4));
+        // A closing tag with no opening is refused.
+        assert!(decode_npdu(&[0x01, 0x00, 0x30, 0x02, 0x0C, 0x0C, 0x01, 0x80, 0x00, 0x01, 0x19, 0x17, 0x3E, 0x1F, 0x3F]).is_err());
     }
 }
