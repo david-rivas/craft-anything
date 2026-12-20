@@ -300,6 +300,76 @@ pub fn read_property_npdu(invoke_id: u8, object: ObjectId, property: u32, array_
     npdu
 }
 
+/// Where a request goes beyond the local network: the destination network and the station's
+/// address on it, as an I-Am passed on by a router reported them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Route {
+    pub network: u16,
+    pub address: Vec<u8>,
+}
+
+/// A ReadProperty NPDU, optionally routed to a station on another network, accepting answers
+/// of up to 1476 octets (for BACnet/IP).
+pub fn read_property_npdu_routed(invoke_id: u8, object: ObjectId, property: u32, array_index: Option<u32>, route: Option<&Route>) -> Vec<u8> {
+    let mut npdu = npdu_header(route);
+    npdu.extend(read_property_apdu(0x05, invoke_id, object, property, array_index));
+    npdu
+}
+
+/// The NPDU header of a confirmed request: expecting a reply, and routed when `route` is given.
+fn npdu_header(route: Option<&Route>) -> Vec<u8> {
+    match route {
+        None => vec![NPDU_VERSION, NPDU_EXPECTING_REPLY],
+        Some(r) => {
+            let mut h = vec![NPDU_VERSION, NPDU_EXPECTING_REPLY | 0x20];
+            h.extend_from_slice(&r.network.to_be_bytes());
+            h.push(u8::try_from(r.address.len()).unwrap_or(0));
+            h.extend_from_slice(r.address.get(..usize::from(u8::try_from(r.address.len()).unwrap_or(0))).unwrap_or(&[]));
+            h.push(0xFF);
+            h
+        }
+    }
+}
+
+/// Wraps an NPDU for BACnet/IP: Original-Unicast-NPDU, or Original-Broadcast-NPDU.
+pub fn bvlc_wrap(npdu: &[u8], broadcast: bool) -> Result<Vec<u8>, Error> {
+    let total = 4 + npdu.len();
+    if total > MAX_FRAME {
+        return Err(Error::TooLarge);
+    }
+    let len = u16::try_from(total).map_err(|_| Error::TooLarge)?;
+    let mut out = vec![BVLC_TYPE, if broadcast { BVLC_BROADCAST } else { BVLC_UNICAST }];
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(npdu);
+    Ok(out)
+}
+
+/// An IPv4 address and UDP port, as a Forwarded-NPDU carries its original sender.
+pub type IpSource = ([u8; 4], u16);
+
+/// The NPDU inside a BACnet/IP datagram, and for a Forwarded-NPDU the original sender's IPv4
+/// address and port.
+pub fn bvlc_unwrap(datagram: &[u8]) -> Result<(&[u8], Option<IpSource>), Error> {
+    let mut r = Reader { buf: datagram, pos: 0 };
+    if r.byte()? != BVLC_TYPE {
+        return Err(Error::NotBacnetIp);
+    }
+    let function = r.byte()?;
+    if usize::from(u16::from_be_bytes(r.array::<2>()?)) != datagram.len() {
+        return Err(Error::Malformed("BVLC length"));
+    }
+    let from = match function {
+        BVLC_UNICAST | BVLC_BROADCAST => None,
+        0x04 => {
+            let ip = r.array::<4>()?;
+            let port = u16::from_be_bytes(r.array::<2>()?);
+            Some((ip, port))
+        }
+        _ => return Err(Error::Unsupported("BVLC function")),
+    };
+    Ok((datagram.get(r.pos..).unwrap_or(&[]), from))
+}
+
 /// A stream-access AtomicReadFile NPDU for an MS/TP data frame: `count` octets of `file` from
 /// `start`. Answers of up to 480 octets are accepted, unsegmented, so keep `count` near 400.
 pub fn atomic_read_file_npdu(invoke_id: u8, file: ObjectId, start: u32, count: u32) -> Vec<u8> {
@@ -711,5 +781,19 @@ mod tests {
         assert_eq!(npdu_source(&npdu), Some((5, vec![0x21])));
         assert!(matches!(decode_npdu(&npdu), Ok(Message::IAm(_))));
         assert_eq!(npdu_source(&global), None);
+    }
+
+    #[test]
+    fn routed_requests_name_their_network_and_station() {
+        let ai = ObjectId::new(object_type::ANALOG_INPUT, 1).unwrap();
+        let route = Route { network: 0x0010, address: vec![0x07] };
+        let npdu = read_property_npdu_routed(4, ai, property::PRESENT_VALUE, None, Some(&route));
+        assert_eq!(npdu.get(..7), Some(&[0x01, 0x24, 0x00, 0x10, 0x01, 0x07, 0xFF][..]));
+        // Wrapped and unwrapped, the same NPDU comes back; the codec reads it as a request it
+        // does not answer.
+        let dgram = bvlc_wrap(&npdu, false).unwrap();
+        assert_eq!(bvlc_unwrap(&dgram).unwrap(), (&npdu[..], None));
+        let plain = read_property_npdu_routed(4, ai, property::PRESENT_VALUE, None, None);
+        assert_eq!(plain.get(..2), Some(&[0x01, 0x04][..]));
     }
 }

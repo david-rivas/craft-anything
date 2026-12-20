@@ -1,4 +1,5 @@
-//! BACnet MS/TP buses through a USB to RS-485 adapter. `packets_mstp_listen` never sends a byte.
+//! BACnet MS/TP buses through a USB to RS-485 adapter, and BACnet/IP networks
+//! (`packets_bacnet_ip_scan`). `packets_mstp_listen` never sends a byte.
 //! `packets_mstp_who_is` joins the token ring at an address the person picks, broadcasts one
 //! Who-Is and passes the token on; it reads and writes no controller property.
 
@@ -89,6 +90,17 @@ pub fn specs() -> Vec<ToolSpec> {
             Requires::Nothing,
             schema_of::<BackupParams>,
             packets_mstp_files_backup,
+        ),
+        spec(
+            "packets_bacnet_ip_scan",
+            "Scan a BACnet/IP network",
+            "Find and read BACnet/IP devices on the local network: broadcast a Who-Is to every network (and send it to target when given), list the devices that answer with their IP address and, for devices behind a router (for example controllers on an ARCNET or MS/TP network under a BACnet/IP router), their network and address. Then read each device as packets_mstp_points_read does (name, vendor, model, versions, and up to max_objects objects with name, present value and units), routing requests through the router when needed. Reads only and writes no property. Uses UDP port 47808; the computer's firewall must let answers in.",
+            "Find every building controller on an Ethernet network, including ones wired behind it, and list its points.",
+            Toolset::Formats,
+            Effects::MUTATES_SESSION.union(Effects::ACCESSES_NETWORK),
+            Requires::Nothing,
+            schema_of::<IpScanParams>,
+            packets_bacnet_ip_scan,
         ),
     ]
 }
@@ -638,124 +650,127 @@ impl DeviceRead {
     }
 }
 
-/// Reads one device with ReadProperty, one request per token, until done or `deadline`.
-fn read_device(ctx: &Ctx<'_>, bus: &mut Bus, device_mac: u8, instance: u32, max_objects: u32, deadline: Instant) -> Result<DeviceRead, ToolError> {
+/// Something that can put one ReadProperty to one device and wait for its answer.
+trait Asker {
+    /// The answer, or `None` when none came after a retry.
+    fn ask(&mut self, ctx: &Ctx<'_>, object: ObjectId, property: u32, index: Option<u32>) -> Result<Option<Message>, ToolError>;
+    /// False once time is up or the link can no longer be used.
+    fn alive(&self) -> bool;
+}
+
+/// One MS/TP station, asked through our place in the token ring.
+struct MstpAsker<'a> {
+    bus: &'a mut Bus,
+    dest: u8,
+    deadline: Instant,
+    next_id: u8,
+}
+
+impl Asker for MstpAsker<'_> {
+    fn ask(&mut self, ctx: &Ctx<'_>, object: ObjectId, property: u32, index: Option<u32>) -> Result<Option<Message>, ToolError> {
+        self.bus.request(ctx, self.dest, &|id| craft_anything_bacnet::read_property_npdu(id, object, property, index), self.deadline, &mut self.next_id)
+    }
+
+    fn alive(&self) -> bool {
+        self.bus.usable(self.deadline)
+    }
+}
+
+/// Reads one device with ReadProperty, one request at a time, until done or the asker gives up.
+fn read_device(ctx: &Ctx<'_>, asker: &mut dyn Asker, instance: u32, max_objects: u32) -> Result<DeviceRead, ToolError> {
     let device = ObjectId::new(object_type::DEVICE, instance).ok_or_else(|| ToolError::invalid("device_instance must be 0 to 4194303"))?;
-    let mut work: VecDeque<(Ask, u8)> =
+    let mut work: VecDeque<Ask> =
         [property::OBJECT_NAME, property::VENDOR_NAME, property::MODEL_NAME, property::FIRMWARE_REVISION, property::APPLICATION_SOFTWARE_VERSION]
             .into_iter()
-            .map(|prop| (Ask::Device(prop), 0))
-            .chain([(Ask::ListCount, 0)])
+            .map(Ask::Device)
+            .chain([Ask::ListCount])
             .collect();
-    let mut asked: Option<(u8, Ask, u8)> = None;
-    let mut next_id: u8 = 0;
     let mut r = DeviceRead { info: serde_json::Map::new(), objects: BTreeMap::new(), list_count: None, error_answers: 0, no_answer: 0, unfinished: 0 };
-    while bus.usable(deadline) {
-        bus.pump(ctx)?;
-        for id in bus.client.take_timed_out() {
-            if let Some((aid, ask, tries)) = asked
-                && aid == id
-            {
-                asked = None;
-                if tries < 1 {
-                    work.push_front((ask, tries + 1));
-                } else {
+    while asker.alive() {
+        let Some(ask) = work.pop_front() else { break };
+        let (obj, prop, index) = match ask {
+            Ask::Device(prop) => (device, prop, None),
+            Ask::ListCount => (device, property::OBJECT_LIST, Some(0)),
+            Ask::ListItem(i) => (device, property::OBJECT_LIST, Some(i)),
+            Ask::Prop(o, prop) => (o, prop, None),
+        };
+        let outcome = match asker.ask(ctx, obj, prop, index)? {
+            Some(Message::ReadPropertyAck { values, .. }) => Ok(values),
+            Some(Message::Error { class, code, .. }) => Err(format!("error class {class} code {code}")),
+            Some(Message::Reject { reason, .. }) => Err(format!("rejected, reason {reason}")),
+            Some(Message::Abort { reason, .. }) => Err(format!("aborted, reason {reason}")),
+            Some(_) => Err("unexpected answer".to_string()),
+            None => {
+                if asker.alive() {
                     r.no_answer += 1;
+                } else {
+                    work.push_front(ask);
                 }
-            }
-        }
-        for (source, npdu) in bus.client.take_replies() {
-            if source != device_mac {
                 continue;
             }
-            let (id, outcome) = match decode_npdu(&npdu) {
-                Ok(Message::ReadPropertyAck { invoke_id, values, .. }) => (invoke_id, Ok(values)),
-                Ok(Message::Error { invoke_id, class, code, .. }) => (invoke_id, Err(format!("error class {class} code {code}"))),
-                Ok(Message::Reject { invoke_id, reason }) => (invoke_id, Err(format!("rejected, reason {reason}"))),
-                Ok(Message::Abort { invoke_id, reason }) => (invoke_id, Err(format!("aborted, reason {reason}"))),
-                _ => continue,
-            };
-            let Some((aid, ask, _)) = asked else { continue };
-            if aid != id {
-                continue;
-            }
-            asked = None;
-            if outcome.is_err() {
-                r.error_answers += 1;
-            }
-            let first = outcome.as_ref().ok().and_then(|v| v.first().cloned());
-            let all = outcome.as_ref().ok().filter(|v| v.len() > 1).map(|v| Value::Array(v.iter().map(value_json).collect()));
-            let err = || json!({"error": outcome.as_ref().err()});
-            match ask {
-                Ask::Device(prop) => {
-                    r.info.insert(property_key(prop).into(), first.as_ref().map(value_json).unwrap_or_else(err));
-                }
-                Ask::ListCount => match first {
-                    Some(craft_anything_bacnet::Value::Unsigned(n)) => {
-                        r.list_count = Some(n);
-                        let take = n.min(u64::from(max_objects)) as u32;
-                        work.extend((1..=take).map(|i| (Ask::ListItem(i), 0)));
-                    }
-                    _ => {
-                        r.info.insert("object_list".into(), json!({"error": outcome.as_ref().err().cloned().unwrap_or_else(|| "unexpected answer".into())}));
-                    }
-                },
-                Ask::ListItem(_) => {
-                    if let Some(craft_anything_bacnet::Value::ObjectId(o)) = first
-                        && o.object_type != object_type::DEVICE
-                    {
-                        let mut m = serde_json::Map::new();
-                        m.insert("type".into(), json!(object_type::name(o.object_type).map(str::to_string).unwrap_or_else(|| o.object_type.to_string())));
-                        m.insert("instance".into(), json!(o.instance));
-                        r.objects.insert((o.object_type, o.instance), m);
-                        work.push_back((Ask::Prop(o, property::OBJECT_NAME), 0));
-                        if has_present_value(o.object_type) {
-                            work.push_back((Ask::Prop(o, property::PRESENT_VALUE), 0));
-                        }
-                        if o.object_type <= object_type::ANALOG_VALUE {
-                            work.push_back((Ask::Prop(o, property::UNITS), 0));
-                        }
-                        // Files and programs: what is loaded, for example a controller's DDC file name.
-                        let extra: &[u32] = match o.object_type {
-                            object_type::FILE => &[property::DESCRIPTION, property::FILE_TYPE, property::FILE_SIZE, property::MODIFICATION_DATE],
-                            object_type::PROGRAM => &[property::DESCRIPTION, property::INSTANCE_OF, property::PROGRAM_STATE],
-                            _ => &[],
-                        };
-                        work.extend(extra.iter().map(|prop| (Ask::Prop(o, *prop), 0)));
-                    }
-                }
-                Ask::Prop(o, prop) => {
-                    if let Some(m) = r.objects.get_mut(&(o.object_type, o.instance)) {
-                        let v = match (&first, prop) {
-                            (Some(craft_anything_bacnet::Value::Enumerated(u)), property::UNITS) => json!({"code": u, "name": units_name(*u)}),
-                            (Some(craft_anything_bacnet::Value::Enumerated(b)), property::PRESENT_VALUE) if (3..=5).contains(&o.object_type) => {
-                                json!(if *b == 0 { "inactive" } else { "active" })
-                            }
-                            (Some(craft_anything_bacnet::Value::Enumerated(st)), property::PROGRAM_STATE) => json!(program_state_name(*st)),
-                            (_, property::MODIFICATION_DATE) if date_time_text(outcome.as_ref().ok()).is_some() => json!(date_time_text(outcome.as_ref().ok())),
-                            (Some(v), _) => all.clone().unwrap_or_else(|| value_json(v)),
-                            (None, _) => err(),
-                        };
-                        m.insert(property_key(prop).into(), v);
-                    }
-                }
-            }
+        };
+        if outcome.is_err() {
+            r.error_answers += 1;
         }
-        if asked.is_none() && bus.client.pending() == 0 {
-            let Some((ask, tries)) = work.pop_front() else { break };
-            let (obj, prop, index) = match ask {
-                Ask::Device(prop) => (device, prop, None),
-                Ask::ListCount => (device, property::OBJECT_LIST, Some(0)),
-                Ask::ListItem(i) => (device, property::OBJECT_LIST, Some(i)),
-                Ask::Prop(o, prop) => (o, prop, None),
-            };
-            next_id = next_id.wrapping_add(1);
-            let npdu = craft_anything_bacnet::read_property_npdu(next_id, obj, prop, index);
-            bus.client.queue(Request::Confirmed { invoke_id: next_id, destination: device_mac, npdu });
-            asked = Some((next_id, ask, tries));
+        let first = outcome.as_ref().ok().and_then(|v| v.first().cloned());
+        let all = outcome.as_ref().ok().filter(|v| v.len() > 1).map(|v| Value::Array(v.iter().map(value_json).collect()));
+        let err = || json!({"error": outcome.as_ref().err()});
+        match ask {
+            Ask::Device(prop) => {
+                r.info.insert(property_key(prop).into(), first.as_ref().map(value_json).unwrap_or_else(err));
+            }
+            Ask::ListCount => match first {
+                Some(craft_anything_bacnet::Value::Unsigned(n)) => {
+                    r.list_count = Some(n);
+                    let take = n.min(u64::from(max_objects)) as u32;
+                    work.extend((1..=take).map(Ask::ListItem));
+                }
+                _ => {
+                    r.info.insert("object_list".into(), json!({"error": outcome.as_ref().err().cloned().unwrap_or_else(|| "unexpected answer".into())}));
+                }
+            },
+            Ask::ListItem(_) => {
+                if let Some(craft_anything_bacnet::Value::ObjectId(o)) = first
+                    && o.object_type != object_type::DEVICE
+                {
+                    let mut m = serde_json::Map::new();
+                    m.insert("type".into(), json!(object_type::name(o.object_type).map(str::to_string).unwrap_or_else(|| o.object_type.to_string())));
+                    m.insert("instance".into(), json!(o.instance));
+                    r.objects.insert((o.object_type, o.instance), m);
+                    work.push_back(Ask::Prop(o, property::OBJECT_NAME));
+                    if has_present_value(o.object_type) {
+                        work.push_back(Ask::Prop(o, property::PRESENT_VALUE));
+                    }
+                    if o.object_type <= object_type::ANALOG_VALUE {
+                        work.push_back(Ask::Prop(o, property::UNITS));
+                    }
+                    // Files and programs: what is loaded, for example a controller's DDC file name.
+                    let extra: &[u32] = match o.object_type {
+                        object_type::FILE => &[property::DESCRIPTION, property::FILE_TYPE, property::FILE_SIZE, property::MODIFICATION_DATE],
+                        object_type::PROGRAM => &[property::DESCRIPTION, property::INSTANCE_OF, property::PROGRAM_STATE],
+                        _ => &[],
+                    };
+                    work.extend(extra.iter().map(|prop| Ask::Prop(o, *prop)));
+                }
+            }
+            Ask::Prop(o, prop) => {
+                if let Some(m) = r.objects.get_mut(&(o.object_type, o.instance)) {
+                    let v = match (&first, prop) {
+                        (Some(craft_anything_bacnet::Value::Enumerated(u)), property::UNITS) => json!({"code": u, "name": units_name(*u)}),
+                        (Some(craft_anything_bacnet::Value::Enumerated(b)), property::PRESENT_VALUE) if (3..=5).contains(&o.object_type) => {
+                            json!(if *b == 0 { "inactive" } else { "active" })
+                        }
+                        (Some(craft_anything_bacnet::Value::Enumerated(st)), property::PROGRAM_STATE) => json!(program_state_name(*st)),
+                        (_, property::MODIFICATION_DATE) if date_time_text(outcome.as_ref().ok()).is_some() => json!(date_time_text(outcome.as_ref().ok())),
+                        (Some(v), _) => all.clone().unwrap_or_else(|| value_json(v)),
+                        (None, _) => err(),
+                    };
+                    m.insert(property_key(prop).into(), v);
+                }
+            }
         }
     }
-    r.unfinished = work.len() + usize::from(asked.is_some());
+    r.unfinished = work.len();
     Ok(r)
 }
 
@@ -811,7 +826,7 @@ fn packets_mstp_points_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     ctx.report(None, format!("Listening on {} for 3 s before joining at address {}", p.port, p.mac));
     bus.join(ctx, 3)?;
     ctx.report(None, format!("Joined at address {}; reading device {instance} at address {}", p.mac, p.device_mac));
-    let r = read_device(ctx, &mut bus, p.device_mac, instance, p.max_objects, deadline)?;
+    let r = read_device(ctx, &mut MstpAsker { bus: &mut bus, dest: p.device_mac, deadline, next_id: 0 }, instance, p.max_objects)?;
 
     let errors = bus.rx.errors;
     let mut lims = Vec::new();
@@ -975,7 +990,7 @@ fn packets_mstp_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             break;
         }
         ctx.report(None, format!("Reading device {inst} at address {dmac} ({} of {})", i + 1, devices.len()));
-        let r = read_device(ctx, &mut bus, *dmac, *inst, p.max_objects, deadline)?;
+        let r = read_device(ctx, &mut MstpAsker { bus: &mut bus, dest: *dmac, deadline, next_id: 0 }, *inst, p.max_objects)?;
         device_limits(&r, p.max_objects, &mut lims);
         reads.push(r.to_json(*dmac, *inst));
     }
@@ -1271,10 +1286,239 @@ fn packets_mstp_files_backup(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     Ok(ToolOutput::evidence(e))
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IpScanParams {
+    /// Broadcast address for Who-Is, for example 192.168.10.255 (default 255.255.255.255).
+    #[serde(default)]
+    pub broadcast: Option<String>,
+    /// A device's IP address to also send Who-Is to directly, for example 192.168.10.229.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// This computer's address on that network, to pick the network card (default: any).
+    #[serde(default)]
+    pub local_ip: Option<String>,
+    /// BACnet/IP UDP port (default 47808).
+    #[serde(default = "default_bacnet_port")]
+    pub udp_port: u16,
+    /// Seconds to wait for I-Am answers, 2 to 30 (default 6).
+    #[serde(default = "default_ip_wait")]
+    pub wait: u32,
+    /// Most objects to read per device, 1 to 500 (default 100).
+    #[serde(default = "default_scan_objects")]
+    pub max_objects: u32,
+    /// Longest time for the whole scan, 10 to 900 seconds (default 300).
+    #[serde(default = "default_scan_seconds")]
+    pub seconds: u32,
+}
+
+fn default_bacnet_port() -> u16 {
+    craft_anything_bacnet::DEFAULT_PORT
+}
+
+fn default_ip_wait() -> u32 {
+    6
+}
+
+/// One BACnet/IP device, asked directly or through a router.
+struct IpAsker<'a> {
+    sock: &'a std::net::UdpSocket,
+    to: std::net::SocketAddr,
+    route: Option<craft_anything_bacnet::Route>,
+    deadline: Instant,
+    next_id: u8,
+}
+
+/// How long to wait for one answer over IP.
+const IP_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl Asker for IpAsker<'_> {
+    fn ask(&mut self, ctx: &Ctx<'_>, object: ObjectId, property: u32, index: Option<u32>) -> Result<Option<Message>, ToolError> {
+        for _ in 0..2 {
+            self.next_id = self.next_id.wrapping_add(1);
+            let id = self.next_id;
+            let npdu = craft_anything_bacnet::read_property_npdu_routed(id, object, property, index, self.route.as_ref());
+            let dgram = craft_anything_bacnet::bvlc_wrap(&npdu, false).map_err(|e| ToolError::invalid(e.to_string()))?;
+            self.sock.send_to(&dgram, self.to).map_err(|e| ToolError::io(self.to, e))?;
+            let until = (Instant::now() + IP_REPLY_TIMEOUT).min(self.deadline);
+            let mut buf = [0u8; 1600];
+            while Instant::now() < until {
+                ctx.cancel.check()?;
+                let (n, from) = match self.sock.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                    // Windows reports an ICMP "port unreachable" from an earlier send this way.
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => return Err(ToolError::io("BACnet/IP socket", e)),
+                };
+                if from.ip() != self.to.ip() {
+                    continue;
+                }
+                let Ok((npdu, _)) = craft_anything_bacnet::bvlc_unwrap(buf.get(..n).unwrap_or(&[])) else { continue };
+                let Ok(m) = decode_npdu(npdu) else { continue };
+                let mid = match &m {
+                    Message::ReadPropertyAck { invoke_id, .. }
+                    | Message::AtomicReadFileAck { invoke_id, .. }
+                    | Message::Error { invoke_id, .. }
+                    | Message::Reject { invoke_id, .. }
+                    | Message::Abort { invoke_id, .. } => *invoke_id,
+                    _ => continue,
+                };
+                if mid == id {
+                    return Ok(Some(m));
+                }
+            }
+            if Instant::now() >= self.deadline {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    fn alive(&self) -> bool {
+        Instant::now() < self.deadline
+    }
+}
+
+fn parse_ip(s: &str, what: &str) -> Result<std::net::Ipv4Addr, ToolError> {
+    s.trim().parse().map_err(|_| ToolError::invalid(format!("{what} {s:?} is not an IPv4 address like 192.168.10.229")))
+}
+
+fn packets_bacnet_ip_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+    let p: IpScanParams = parse_params(params)?;
+    if !(2..=30).contains(&p.wait) {
+        return Err(ToolError::invalid("wait must be 2 to 30"));
+    }
+    if !(1..=500).contains(&p.max_objects) {
+        return Err(ToolError::invalid("max_objects must be 1 to 500"));
+    }
+    if !(10..=900).contains(&p.seconds) {
+        return Err(ToolError::invalid("seconds must be 10 to 900"));
+    }
+    let broadcast = match &p.broadcast {
+        Some(b) => parse_ip(b, "broadcast")?,
+        None => Ipv4Addr::BROADCAST,
+    };
+    let target = p.target.as_deref().map(|t| parse_ip(t, "target")).transpose()?;
+    let local = p.local_ip.as_deref().map(|l| parse_ip(l, "local_ip")).transpose()?.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let deadline = Instant::now() + Duration::from_secs(u64::from(p.seconds));
+    let mut lims = Vec::new();
+
+    // Answers to a broadcast Who-Is are often broadcast to the BACnet port, so listen on it when free.
+    let (sock, on_bacnet_port) = match UdpSocket::bind(SocketAddr::new(IpAddr::V4(local), p.udp_port)) {
+        Ok(s) => (s, true),
+        Err(_) => (UdpSocket::bind(SocketAddr::new(IpAddr::V4(local), 0)).map_err(|e| ToolError::io("BACnet/IP socket", e))?, false),
+    };
+    if !on_bacnet_port {
+        lims.push(Limitation::new(
+            "port_busy",
+            format!("UDP port {} is in use by another program (WebCTRL or another BACnet tool?), so a spare port was used; devices that answer only by broadcast to {} will be missed. Close the other program and run again.", p.udp_port, p.udp_port),
+        ));
+    }
+    sock.set_broadcast(true).map_err(|e| ToolError::io("BACnet/IP socket", e))?;
+    sock.set_read_timeout(Some(Duration::from_millis(200))).map_err(|e| ToolError::io("BACnet/IP socket", e))?;
+
+    let who_is = craft_anything_bacnet::who_is_npdu_global(None).map_err(|e| ToolError::invalid(e.to_string()))?;
+    let dgram = craft_anything_bacnet::bvlc_wrap(&who_is, true).map_err(|e| ToolError::invalid(e.to_string()))?;
+    ctx.report(None, format!("Sending Who-Is to {broadcast}{}", target.map(|t| format!(" and {t}")).unwrap_or_default()));
+    let mut sent_to = Vec::new();
+    for to in std::iter::once(broadcast).chain(target) {
+        let addr = SocketAddr::new(IpAddr::V4(to), p.udp_port);
+        match sock.send_to(&dgram, addr) {
+            Ok(_) => sent_to.push(to.to_string()),
+            Err(e) => lims.push(Limitation::new("send_failed", format!("Couldn't send to {to}: {e}"))),
+        }
+    }
+
+    // Collect I-Am answers: (instance) -> (reply address, route, json).
+    let mut found: BTreeMap<u32, (SocketAddr, Option<craft_anything_bacnet::Route>, Value)> = BTreeMap::new();
+    let until = (Instant::now() + Duration::from_secs(u64::from(p.wait))).min(deadline);
+    let mut buf = [0u8; 1600];
+    let mut datagrams = 0u64;
+    while Instant::now() < until {
+        ctx.cancel.check()?;
+        let (n, from) = match sock.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset) => continue,
+            Err(e) => return Err(ToolError::io("BACnet/IP socket", e)),
+        };
+        datagrams += 1;
+        let Ok((npdu, forwarded)) = craft_anything_bacnet::bvlc_unwrap(buf.get(..n).unwrap_or(&[])) else { continue };
+        let Ok(Message::IAm(i)) = decode_npdu(npdu) else { continue };
+        let reply_to = match forwarded {
+            Some((ip, port)) => SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port),
+            None => from,
+        };
+        let route = craft_anything_bacnet::npdu_source(npdu).map(|(network, address)| craft_anything_bacnet::Route { network, address });
+        let mut d = json!({"device_instance": i.device.instance, "ip": reply_to.to_string(), "vendor_id": i.vendor_id, "max_apdu": i.max_apdu});
+        if let Some(r) = &route {
+            d["routed"] = json!({"network": r.network, "address": r.address.iter().map(|b| format!("{b:02x}")).collect::<String>()});
+        }
+        found.insert(i.device.instance, (reply_to, route, d));
+    }
+    ctx.report(None, format!("{} device(s) answered", found.len()));
+
+    let mut reads = Vec::new();
+    for (i, (inst, (to, route, _))) in found.iter().enumerate() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        ctx.report(None, format!("Reading device {inst} ({} of {})", i + 1, found.len()));
+        let mut asker = IpAsker { sock: &sock, to: *to, route: route.clone(), deadline, next_id: 0 };
+        let r = read_device(ctx, &mut asker, *inst, p.max_objects)?;
+        device_limits(&r, p.max_objects, &mut lims);
+        let mut j = r.to_json(0, *inst);
+        if let Some(m) = j.as_object_mut() {
+            m.remove("device_mac");
+            m.insert("ip".into(), json!(to.to_string()));
+            if let Some(rt) = route {
+                m.insert("routed".into(), json!({"network": rt.network, "address": rt.address.iter().map(|b| format!("{b:02x}")).collect::<String>()}));
+            }
+        }
+        reads.push(j);
+    }
+    if found.is_empty() {
+        lims.push(Limitation::new(
+            "no_answer",
+            "No device answered. Check that this computer has an address on the controllers' network (for example 192.168.10.x), that the firewall allows UDP 47808 in, and try target with a controller's IP.",
+        ));
+    } else if reads.len() < found.len() {
+        lims.push(Limitation::new("time", format!("Time ran out after {} of {} device(s); run again with more seconds.", reads.len(), found.len())));
+    }
+    let points: usize = reads.iter().filter_map(|r| r["objects"].as_array().map(Vec::len)).sum();
+    let routed = found.values().filter(|(_, r, _)| r.is_some()).count();
+    let summary = format!("{} device(s) answered Who-Is ({routed} behind a router); read {} of them, {points} point(s) in all.", found.len(), reads.len());
+    let subject = Subject { kind: "network".into(), sha256: None, name: Some(broadcast.to_string()) };
+    let e = builder(ctx, "packets_bacnet_ip_scan", subject, params_json(&p))
+        .result(json!({
+            "who_is_sent_to": sent_to,
+            "listening_on_bacnet_port": on_bacnet_port,
+            "datagrams_received": datagrams,
+            "devices_found": found.values().map(|(_, _, d)| d.clone()).collect::<Vec<_>>(),
+            "devices": reads,
+        }))
+        .summary(summary)
+        .confidence(Confidence::Observed)
+        .authority(Authority::OurRun)
+        .limitations(lims)
+        .coverage(Coverage::complete(found.len() as u64))
+        .build()?;
+    Ok(ToolOutput::evidence(e))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{CallOptions, Caller, Engine};
     use serde_json::json;
+
+    #[test]
+    fn ip_scan_refuses_bad_addresses_before_sending() {
+        let e = Engine::new(crate::testing::session());
+        for bad in [json!({"target": "192.168.10"}), json!({"broadcast": "nowhere"}), json!({"wait": 0})] {
+            assert!(e.call("packets_bacnet_ip_scan", bad.clone(), CallOptions::new(Caller::Mcp)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn backup_refuses_a_relative_folder() {
