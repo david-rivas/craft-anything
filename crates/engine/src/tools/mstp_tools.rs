@@ -1284,8 +1284,11 @@ fn read_device(ctx: &Ctx<'_>, asker: &mut dyn Asker, instance: u32, max_objects:
             },
             Ask::ListItem(_) => {
                 if let Some(craft_anything_bacnet::Value::ObjectId(o)) = first
-                    && o.object_type != object_type::DEVICE
+                    && o.object_type == object_type::DEVICE
                 {
+                    // The device's own entry in its object list carries its real instance.
+                    r.info.insert("device_instance_in_object_list".into(), json!(o.instance));
+                } else if let Some(craft_anything_bacnet::Value::ObjectId(o)) = first {
                     let mut m = serde_json::Map::new();
                     m.insert("type".into(), json!(object_type::name(o.object_type).map(str::to_string).unwrap_or_else(|| o.object_type.to_string())));
                     m.insert("instance".into(), json!(o.instance));
