@@ -27,6 +27,9 @@ process-wrap = { version = "10", default-features = false, features = ["std", "p
 # Process capture under a pseudo-terminal (safe public APIs; we write no unsafe).
 portable-pty = "0.9"
 vt100 = "0.16"
+# Listening on serial ports (a BACnet MS/TP bus through a USB to RS-485 adapter); already in the
+# tree through portable-pty. BSD-2-Clause OR Apache-2.0.
+serial2 = "0.2"
 # Whether a folder's file system clones copies (clonefile, FICLONE, ReFS block cloning; safe API).
 reflink-copy = "0.1"
 

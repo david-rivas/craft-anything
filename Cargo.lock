@@ -1428,6 +1428,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-anything-bacnet"
+version = "0.7.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-anything-cli"
 version = "0.7.0"
 dependencies = [
@@ -1472,6 +1480,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
  "craft-anything-analysis",
+ "craft-anything-bacnet",
  "craft-anything-disasm",
  "craft-anything-engines",
  "craft-anything-evidence",
@@ -1630,6 +1639,7 @@ dependencies = [
  "reflink-copy",
  "serde",
  "serde_json",
+ "serial2",
  "sha2 0.10.9",
  "tempfile",
  "vt100",

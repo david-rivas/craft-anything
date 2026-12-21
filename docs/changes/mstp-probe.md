@@ -1,0 +1,1 @@
+- New `packets_mstp_probe`: for a quiet RS-485 wire such as a controller's local service port, listens 2 s, then (only if silent) sends Poll-For-Master to every master address and a wildcard-device ReadProperty of the name to every address, and reports who answered plus the first raw bytes. Reads only.

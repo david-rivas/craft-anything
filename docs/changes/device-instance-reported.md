@@ -1,0 +1,2 @@
+- Device reads report `device_instance_reported`: the real instance a device names when it is asked through the wildcard instance.
+- Device reads also report `device_instance_in_object_list`, the device entry in its own object list.

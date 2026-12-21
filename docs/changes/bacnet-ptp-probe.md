@@ -1,0 +1,1 @@
+- BACnet Point-To-Point (clause 10) framing in `craft-anything-bacnet` (`ptp` module) and a new `packets_bacnet_ptp_probe` tool: opens a PTP session on a serial port, sends one Who-Is, reads the answering device's name and disconnects. Reads only. Frame CRCs were checked by hand against the public PTP samples on bacnet.org.
