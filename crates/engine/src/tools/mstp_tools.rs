@@ -1237,7 +1237,13 @@ fn read_device(ctx: &Ctx<'_>, asker: &mut dyn Asker, instance: u32, max_objects:
             Ask::Prop(o, prop) => (o, prop, None),
         };
         let outcome = match asker.ask(ctx, obj, prop, index)? {
-            Some(Message::ReadPropertyAck { values, .. }) => Ok(values),
+            Some(Message::ReadPropertyAck { values, object, .. }) => {
+                // A device asked through the wildcard instance names its real one in the answer.
+                if object.object_type == object_type::DEVICE && object.instance != WILDCARD_DEVICE && !r.info.contains_key("device_instance_reported") {
+                    r.info.insert("device_instance_reported".into(), json!(object.instance));
+                }
+                Ok(values)
+            }
             Some(Message::Error { class, code, .. }) => Err(format!("error class {class} code {code}")),
             Some(Message::Reject { reason, .. }) => Err(format!("rejected, reason {reason}")),
             Some(Message::Abort { reason, .. }) => Err(format!("aborted, reason {reason}")),

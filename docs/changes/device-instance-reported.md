@@ -1,0 +1,1 @@
+- Device reads report `device_instance_reported`: the real instance a device names when it is asked through the wildcard instance.
